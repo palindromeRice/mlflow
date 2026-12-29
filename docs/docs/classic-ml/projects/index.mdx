@@ -188,6 +188,8 @@ not automatically update when a newer version becomes available.
 Pin package versions or Git revisions under `dependencies` in `python_env.yaml`, or in a
 requirements file listed there. To use a different version, update the pin. For example,
 changing `scikit-learn==1.2.0` to `scikit-learn==1.2.1` selects a different cached environment.
+With `--env-manager uv`, a project that contains a `uv.lock` file installs the locked versions
+instead, so update the lock file together with the pin.
 
 To rebuild an unchanged environment definition, first stop any project runs and model servers
 using that environment, because they can share the same cached environment. Remove the specific
