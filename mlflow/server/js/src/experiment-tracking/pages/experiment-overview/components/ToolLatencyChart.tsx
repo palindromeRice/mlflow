@@ -2,7 +2,7 @@ import React, { useCallback } from 'react';
 import { LightningIcon, useDesignSystemTheme } from '@databricks/design-system';
 import { FormattedMessage, useIntl } from 'react-intl';
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend } from 'recharts';
-import { useToolLatencyChartData } from '../hooks/useToolLatencyChartData';
+import { useToolLatencyChartData, type ToolLatencyDataPoint } from '../hooks/useToolLatencyChartData';
 import { useItemSelection } from '../hooks/useItemSelection';
 import {
   OverviewChartLoadingState,
@@ -88,7 +88,7 @@ export const ToolLatencyChart: React.FC = () => {
       </div>
 
       {/* Chart */}
-      <div css={{ height: 300, marginTop: theme.spacing.sm }}>
+      <div css={{ height: 300, marginTop: 'var(--db-space-2)' }}>
         {hasData && displayedItems.length > 0 ? (
           <ResponsiveContainer width="100%" height="100%">
             <LineChart data={chartData} margin={{ top: 10, right: 10, left: 10, bottom: 0 }}>
@@ -110,7 +110,8 @@ export const ToolLatencyChart: React.FC = () => {
                   <Line
                     key={toolName}
                     type="monotone"
-                    dataKey={toolName}
+                    name={toolName}
+                    dataKey={(dataPoint: ToolLatencyDataPoint) => dataPoint.values[toolName]}
                     stroke={getChartColor(originalIndex)}
                     strokeWidth={2}
                     strokeOpacity={getOpacity(toolName)}

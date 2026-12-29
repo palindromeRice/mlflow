@@ -2,7 +2,7 @@ import { resolve } from 'node:path';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
-import type { TranscriptEntry } from '../src/types';
+import type { AttachmentInfo, TranscriptEntry } from '../src/types';
 
 // Keep unit tests offline and deterministic: disable the remote model-catalog
 // lookup so processTranscript prices with the bundled snapshot. Restored in
@@ -321,23 +321,44 @@ describe('processTranscript', () => {
   });
 
   describe('token usage', () => {
-    it('preserves cache tokens as separate fields and excludes cache from total', async () => {
-      await processTranscript(resolve(FIXTURES_DIR, 'with-usage.jsonl'), 'test-session-usage');
+    it.each([
+      { cacheTokens: {}, expectedInput: 10 },
+      {
+        cacheTokens: { cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        expectedInput: 10,
+      },
+      { cacheTokens: { cache_read_input_tokens: 40 }, expectedInput: 50 },
+      { cacheTokens: { cache_creation_input_tokens: 100 }, expectedInput: 110 },
+      {
+        cacheTokens: { cache_read_input_tokens: 40, cache_creation_input_tokens: 100 },
+        expectedInput: 150,
+      },
+    ])(
+      'includes cache tokens in input and total usage: $cacheTokens',
+      async ({ cacheTokens, expectedInput }) => {
+        const tmpDir = mkdtempSync(resolve(tmpdir(), 'cc-test-'));
+        const transcriptPath = resolve(tmpDir, 'cache.jsonl');
+        const entries = readFileSync(resolve(FIXTURES_DIR, 'with-usage.jsonl'), 'utf8')
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line) as TranscriptEntry);
+        entries[1].message!.usage = { input_tokens: 10, output_tokens: 25, ...cacheTokens };
+        writeFileSync(transcriptPath, entries.map((entry) => JSON.stringify(entry)).join('\n'));
+        await processTranscript(transcriptPath, 'test-session-usage');
 
-      const llms = getSpansByType('LLM');
-      expect(llms).toHaveLength(1);
+        const llms = getSpansByType('LLM');
+        expect(llms).toHaveLength(1);
 
-      const tokenUsage = llms[0].attributes['mlflow.chat.tokenUsage'];
-      expect(tokenUsage).toBeDefined();
-      // input_tokens stays as the non-cached input the API reports.
-      expect(tokenUsage.input_tokens).toBe(10);
-      expect(tokenUsage.output_tokens).toBe(25);
-      // total = input + output, cache excluded (matches mlflow.anthropic.autolog).
-      expect(tokenUsage.total_tokens).toBe(35);
-      // Cache fields are surfaced as separate optional keys.
-      expect(tokenUsage.cache_read_input_tokens).toBe(40);
-      expect(tokenUsage.cache_creation_input_tokens).toBe(100);
-    });
+        const tokenUsage = llms[0].attributes['mlflow.chat.tokenUsage'];
+        expect(tokenUsage).toBeDefined();
+        expect(tokenUsage).toEqual({
+          input_tokens: expectedInput,
+          output_tokens: 25,
+          total_tokens: expectedInput + 25,
+          ...cacheTokens,
+        });
+      },
+    );
 
     it('omits cache token keys when the API does not report them', async () => {
       const tmpDir = mkdtempSync(resolve(tmpdir(), 'cc-test-'));
@@ -377,7 +398,7 @@ describe('processTranscript', () => {
       const usageKey = 'mlflow.chat.tokenUsage';
       const usageField = (field: string) =>
         llms.map((llm) => Number(llm.attributes[usageKey][field]));
-      expect(usageField('input_tokens')).toEqual(Array(3).fill(10));
+      expect(usageField('input_tokens')).toEqual(Array(3).fill(150));
       expect(usageField('output_tokens')).toEqual(Array(3).fill(25));
       expect(llms[2].endTimeNs! - llms[2].startTimeNs!).toBe(2_500_000_000);
       const root = getSpansByName('claude_code_conversation')[0];
@@ -687,6 +708,76 @@ describe('processTranscript', () => {
       const steerMessages = inputMessages.filter((m) => m.content === 'also tell me about Java');
       expect(steerMessages).toHaveLength(1);
       expect(steerMessages[0].role).toBe('user');
+    });
+
+    const FIRST_PROMPT = 'Run the tests.';
+
+    async function processTurn(...midTurnEntries: TranscriptEntry[]) {
+      const tmpDir = mkdtempSync(resolve(tmpdir(), 'cc-test-'));
+      const path = resolve(tmpDir, 'mid-turn.jsonl');
+      const entries: TranscriptEntry[] = [
+        queuedCommand({ prompt: 'message from the previous turn' }),
+        {
+          type: 'user',
+          message: { role: 'user', content: FIRST_PROMPT },
+          timestamp: '2025-01-15T10:00:00.000Z',
+        },
+        ...midTurnEntries,
+        {
+          type: 'assistant',
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] },
+          timestamp: '2025-01-15T10:00:02.000Z',
+        },
+      ];
+      writeFileSync(path, entries.map((e) => JSON.stringify(e)).join('\n') + '\n');
+      await processTranscript(path, 'mid-turn-session');
+      return getSpansByName('claude_code_conversation')[0].inputs.prompt as string;
+    }
+
+    function queuedCommand(attachment: Partial<AttachmentInfo>): TranscriptEntry {
+      return {
+        type: 'attachment',
+        attachment: { type: 'queued_command', commandMode: 'prompt', ...attachment },
+        timestamp: '2025-01-15T10:00:01.000Z',
+      };
+    }
+
+    it('includes messages delivered mid-turn in the root input and request preview', async () => {
+      const prompt = await processTurn(
+        queuedCommand({ prompt: 'What is the capital of France?' }),
+        queuedCommand({
+          prompt: [{ type: 'text', text: 'And of Japan?' }],
+          origin: { kind: 'human' },
+        }),
+      );
+
+      expect(prompt).toBe(`${FIRST_PROMPT}\n\nWhat is the capital of France?\n\nAnd of Japan?`);
+      expect(mockTraceInfo.requestPreview).toBe(prompt);
+    });
+
+    it.each<[string, TranscriptEntry]>([
+      [
+        'a background-task notification',
+        queuedCommand({
+          prompt: '<task-notification>done</task-notification>',
+          commandMode: 'task-notification',
+          origin: { kind: 'task-notification' },
+        }),
+      ],
+      ['a message from another agent', queuedCommand({ prompt: 'hi', origin: { kind: 'peer' } })],
+      ['a scheduled prompt', queuedCommand({ prompt: 'check CI', isMeta: true })],
+      [
+        'a message still queued when the turn ends',
+        {
+          type: 'queue-operation',
+          operation: 'enqueue',
+          content: 'next turn',
+          timestamp: '2025-01-15T10:00:01.000Z',
+        },
+      ],
+    ])('leaves %s out of the root input and request preview', async (_, entry) => {
+      expect(await processTurn(entry)).toBe(FIRST_PROMPT);
+      expect(mockTraceInfo.requestPreview).toBe(FIRST_PROMPT);
     });
   });
 });

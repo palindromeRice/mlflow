@@ -13,12 +13,12 @@ import React, { useMemo, useState } from 'react';
 import { PageContainer } from '../../../common/components/PageContainer';
 import { useNavigate, useParams } from '../../../common/utils/RoutingUtils';
 import Utils from '../../../common/utils/Utils';
-import { MLFLOW_ISSUE_DETECTION_JOB_ID_TAG, RunPageTabName } from '../../constants';
+import { RunPageTabName } from '../../constants';
+import { ExperimentTrashGate } from '../experiment-trash/ExperimentTrashGate';
 import { RenameRunModal } from '../modals/RenameRunModal';
-import { RunViewArtifactTab } from './RunViewArtifactTab';
 import { RunViewHeader, type RunViewHeaderProps } from './RunViewHeader';
-import { RunViewIssuesTab } from './RunViewIssuesTab';
 import { RunViewOverview } from './RunViewOverview';
+import { RunPageLazyTab } from './RunPageLazyTab';
 import { useRunDetailsPageData } from './hooks/useRunDetailsPageData';
 import { useRunViewActiveTab } from './useRunViewActiveTab';
 import type { ReduxState } from '../../../redux-types';
@@ -31,7 +31,6 @@ import { FormattedMessage } from 'react-intl';
 import { isSystemMetricKey } from '../../utils/MetricsUtils';
 import DeleteRunModal from '../modals/DeleteRunModal';
 import Routes from '../../routes';
-import { RunViewMetricCharts } from './RunViewMetricCharts';
 import {
   shouldEnableGraphQLRunDetailsPage,
   shouldUseGetLoggedModelsBatchAPI,
@@ -42,6 +41,21 @@ import { useLoggedModelsForExperimentRun } from '../experiment-page/hooks/useLog
 import { useLoggedModelsForExperimentRunV2 } from '../experiment-page/hooks/useLoggedModelsForExperimentRunV2';
 import { useExperimentKind } from '../../utils/ExperimentKindUtils';
 import type { KeyValueEntity } from '../../../common/types';
+
+const RunViewArtifactTab = React.lazy(() =>
+  import('./RunViewArtifactTab').then((module) => ({ default: module.RunViewArtifactTab })),
+);
+const RunViewMetricCharts = React.lazy(() =>
+  import('./RunViewMetricCharts').then((module) => ({ default: module.RunViewMetricCharts })),
+);
+
+const TabLoadingState = () => (
+  <div css={{ width: '100%' }}>
+    {[...Array(3).keys()].map((i) => (
+      <ParagraphSkeleton key={i} seed={`tab-${i}`} />
+    ))}
+  </div>
+);
 
 const RunPageLoadingState = () => (
   <PageContainer>
@@ -171,51 +185,51 @@ export const RunPage = (props: RunPageProps) => {
     switch (activeTab) {
       case RunPageTabName.MODEL_METRIC_CHARTS:
         return (
-          <RunViewMetricCharts
-            key="model"
-            mode="model"
-            metricKeys={modelMetricKeys}
-            runInfo={runInfo}
-            latestMetrics={latestMetrics}
-            tags={tags}
-            params={params}
-          />
+          <RunPageLazyTab tab={activeTab} resetKey={safeRunUuid} fallback={<TabLoadingState />}>
+            <RunViewMetricCharts
+              key="model"
+              mode="model"
+              metricKeys={modelMetricKeys}
+              runInfo={runInfo}
+              latestMetrics={latestMetrics}
+              tags={tags}
+              params={params}
+            />
+          </RunPageLazyTab>
         );
 
       case RunPageTabName.SYSTEM_METRIC_CHARTS:
         return (
-          <RunViewMetricCharts
-            key="system"
-            mode="system"
-            metricKeys={systemMetricKeys}
-            runInfo={runInfo}
-            latestMetrics={latestMetrics}
-            tags={tags}
-            params={params}
-          />
+          <RunPageLazyTab tab={activeTab} resetKey={safeRunUuid} fallback={<TabLoadingState />}>
+            <RunViewMetricCharts
+              key="system"
+              mode="system"
+              metricKeys={systemMetricKeys}
+              runInfo={runInfo}
+              latestMetrics={latestMetrics}
+              tags={tags}
+              params={params}
+            />
+          </RunPageLazyTab>
         );
       case RunPageTabName.EVALUATIONS:
         return renderEvaluationTab();
       case RunPageTabName.ARTIFACTS:
         return (
-          <RunViewArtifactTab
-            runUuid={safeRunUuid}
-            runTags={tags}
-            runOutputs={runOutputs}
-            experimentId={safeExperimentId}
-            artifactUri={runInfo.artifactUri ?? undefined}
-          />
+          <RunPageLazyTab tab={activeTab} resetKey={safeRunUuid} fallback={<TabLoadingState />}>
+            <RunViewArtifactTab
+              runUuid={safeRunUuid}
+              runTags={tags}
+              runName={runInfo.runName}
+              runInputs={runInputs}
+              runOutputs={runOutputs}
+              experimentId={safeExperimentId}
+              artifactUri={runInfo.artifactUri ?? undefined}
+            />
+          </RunPageLazyTab>
         );
       case RunPageTabName.TRACES:
         return renderEvaluationTab();
-      case RunPageTabName.ISSUES:
-        return (
-          <RunViewIssuesTab
-            runUuid={safeRunUuid}
-            experimentId={safeExperimentId}
-            jobId={tags[MLFLOW_ISSUE_DETECTION_JOB_ID_TAG]?.value}
-          />
-        );
     }
 
     if (renderCustomOverview) {
@@ -358,4 +372,13 @@ export const RunPage = (props: RunPageProps) => {
   );
 };
 
-export default RunPage;
+const RunPageRoute = (props: RunPageProps) => {
+  const { experimentId } = useParams();
+  return (
+    <ExperimentTrashGate experimentId={experimentId}>
+      <RunPage {...props} />
+    </ExperimentTrashGate>
+  );
+};
+
+export default RunPageRoute;

@@ -31,7 +31,17 @@ jest.mock('./hooks/useCanManageReviews', () => ({
   useCanManageReviews: () => mockCanManage,
   useCanEditReviews: () => mockCanEdit,
 }));
-jest.mock('./CreateReviewQueueModal', () => ({ CreateReviewQueueModal: () => null }));
+jest.mock('./CreateReviewQueueModal', () => ({
+  CreateReviewQueueModal: ({ onClose }: { onClose: () => void }) => (
+    <button type="button" onClick={onClose}>
+      Dismiss new queue
+    </button>
+  ),
+}));
+const mockAssignItems = jest.fn();
+jest.mock('./hooks/useSetReviewQueueItemAssigneesMutation', () => ({
+  useSetReviewQueueItemAssigneesMutation: () => ({ mutate: mockAssignItems }),
+}));
 
 const mockAddItems = jest.fn<(...args: any[]) => Promise<any>>();
 jest.mock('./hooks/useAddItemsToReviewQueueMutation', () => ({
@@ -103,18 +113,21 @@ jest.mock('../../components/label-schemas', () => ({
 
 const renderDropdown = (props?: {
   open?: boolean;
+  traceIds?: string[];
   onOpenChange?: (open: boolean) => void;
-  onCloseDrawer?: () => void;
+  onDialogOpenChange?: (open: boolean) => void;
+  notify?: React.ComponentProps<typeof AddToReviewQueueDropdown>['notify'];
 }) =>
   render(
     <IntlProvider locale="en">
       <DesignSystemProvider>
         <AddToReviewQueueDropdown
           experimentId="exp-1"
-          selectedTraceInfos={[{ trace_id: 'tr-1' } as any]}
+          selectedTraceInfos={(props?.traceIds ?? ['tr-1']).map((trace_id) => ({ trace_id }) as any)}
           open={props?.open}
           onOpenChange={props?.onOpenChange}
-          onCloseDrawer={props?.onCloseDrawer}
+          onDialogOpenChange={props?.onDialogOpenChange}
+          notify={props?.notify}
         >
           <button type="button">Trigger</button>
         </AddToReviewQueueDropdown>
@@ -175,11 +188,10 @@ describe('AddToReviewQueueDropdown', () => {
   });
 
   it('assigns traces to a searched user queue for an authenticated editor', async () => {
-    const onCloseDrawer = jest.fn();
     mockAuthAvailable = true;
     mockUsers = [{ id: 2, username: 'alice', is_admin: false }];
     mockGetOrCreateUserQueue.mockResolvedValue({ review_queue: { queue_id: 'rq-alice' } });
-    renderDropdown({ open: true, onCloseDrawer });
+    renderDropdown({ open: true });
 
     fireEvent.change(screen.getByPlaceholderText(/search/i), { target: { value: 'ali' } });
     fireEvent.click(await screen.findByRole('checkbox', { name: 'alice' }));
@@ -191,11 +203,7 @@ describe('AddToReviewQueueDropdown', () => {
         created_by: 'default',
       });
       expect(mockAddItems).toHaveBeenCalledWith({ queue_id: 'rq-alice', item_ids: ['tr-1'] });
-      expect(onCloseDrawer).toHaveBeenCalledTimes(1);
       expect(Utils.displayGlobalInfoNotification).toHaveBeenCalledTimes(1);
-      expect(onCloseDrawer.mock.invocationCallOrder[0]).toBeLessThan(
-        jest.mocked(Utils.displayGlobalInfoNotification).mock.invocationCallOrder[0],
-      );
     });
   });
 
@@ -210,16 +218,11 @@ describe('AddToReviewQueueDropdown', () => {
   });
 
   it('immediately adds traces when a queue is clicked and shows a toast', async () => {
-    const onCloseDrawer = jest.fn();
-    renderDropdown({ open: true, onCloseDrawer });
+    renderDropdown({ open: true });
 
     fireEvent.click(screen.getByRole('checkbox', { name: 'Default queue' }));
 
     await waitFor(() => expect(mockAddItems).toHaveBeenCalledWith({ queue_id: 'rq-default', item_ids: ['tr-1'] }));
-    expect(onCloseDrawer).toHaveBeenCalledTimes(1);
-    expect(onCloseDrawer.mock.invocationCallOrder[0]).toBeLessThan(
-      jest.mocked(Utils.displayGlobalInfoNotification).mock.invocationCallOrder[0],
-    );
     expect(Utils.displayGlobalInfoNotification).toHaveBeenCalledTimes(1);
 
     const [toastNode, duration] = jest.mocked(Utils.displayGlobalInfoNotification).mock.calls[0];
@@ -237,6 +240,23 @@ describe('AddToReviewQueueDropdown', () => {
     expect(findLinkTarget(toastNode)).toBe(
       `${generatePath(RoutePaths.experimentPageTabReviewQueue, { experimentId: 'exp-1' })}?selectedQueueId=rq-default`,
     );
+  });
+
+  it('uses injected success and error notifications instead of legacy notifications', async () => {
+    const notify = { success: jest.fn(), error: jest.fn() };
+    renderDropdown({ open: true, notify });
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Default queue' }));
+    await waitFor(() => expect(notify.success).toHaveBeenCalledTimes(1));
+
+    mockAddItems.mockRejectedValueOnce(new Error('Attach failed'));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Relevance' }));
+    await waitFor(() =>
+      expect(notify.error).toHaveBeenCalledWith(undefined, 'Failed to update the review queue: Attach failed'),
+    );
+
+    expect(Utils.displayGlobalInfoNotification).not.toHaveBeenCalled();
+    expect(Utils.displayGlobalErrorNotification).not.toHaveBeenCalled();
   });
 
   it('surfaces a failed destination resolution instead of swallowing it', async () => {
@@ -262,29 +282,57 @@ describe('AddToReviewQueueDropdown', () => {
     expect(Utils.displayGlobalInfoNotification).not.toHaveBeenCalled();
   });
 
+  it('offers assignment of the attached traces to members of a queue the reviewer manages', async () => {
+    mockListQueues = [{ ...mockListQueues[0], users: ['alex', 'sam'] }];
+    mockAddItems.mockResolvedValueOnce({ items: [{ item_id: 'tr-1' }] });
+    const onDialogOpenChange = jest.fn();
+    renderDropdown({ open: true, onDialogOpenChange });
+
+    expect(screen.queryByRole('button', { name: 'Assign reviewers in Relevance' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('option', { name: 'Relevance' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Assign reviewers in Relevance' }));
+    expect(onDialogOpenChange.mock.calls).toEqual([[true]]);
+    fireEvent.click(screen.getByRole('combobox', { name: /^Select reviewers/ }));
+    fireEvent.click(screen.getByRole('option', { name: 'alex' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(mockAssignItems).toHaveBeenCalledWith(
+      { queue_id: 'rq-custom', item_ids: ['tr-1'], assignees: ['alex'], operation: 'add' },
+      expect.objectContaining({ onSuccess: expect.any(Function) }),
+    );
+  });
+
+  it('explains why reviewer assignment is unavailable after attaching more than 100 traces', async () => {
+    const traceIds = Array.from({ length: 101 }, (_, index) => `tr-${index}`);
+    mockListQueues = [{ ...mockListQueues[0], users: ['alex'] }];
+    mockAddItems.mockResolvedValueOnce({ items: traceIds.map((item_id) => ({ item_id })) });
+    renderDropdown({ open: true, traceIds });
+
+    fireEvent.click(screen.getByRole('option', { name: 'Relevance' }));
+    const assign = await screen.findByRole('button', { name: 'Assign reviewers in Relevance' });
+    expect(assign).toBeDisabled();
+    const trigger = assign.closest('[tabindex="0"]');
+    expect(trigger).not.toBeNull();
+    fireEvent.focus(trigger!);
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('Select up to 100 traces to edit assignees.');
+  });
+
   it('un-checking a queue removes the traces from it', async () => {
-    const onCloseDrawer = jest.fn();
-    renderDropdown({ open: true, onCloseDrawer });
+    renderDropdown({ open: true });
 
     // First click adds.
     fireEvent.click(screen.getByRole('checkbox', { name: 'Relevance' }));
     await waitFor(() => expect(mockAddItems).toHaveBeenCalledWith({ queue_id: 'rq-custom', item_ids: ['tr-1'] }));
-    expect(onCloseDrawer).toHaveBeenCalledTimes(1);
-    expect(onCloseDrawer.mock.invocationCallOrder[0]).toBeLessThan(
-      jest.mocked(Utils.displayGlobalInfoNotification).mock.invocationCallOrder[0],
-    );
     // Wait for the checked state to settle before clicking again.
     await waitFor(() => expect(screen.getByRole('checkbox', { name: 'Relevance' })).toBeChecked());
 
     // Second click removes.
     fireEvent.click(screen.getByRole('checkbox', { name: 'Relevance' }));
     await waitFor(() => expect(mockRemoveItems).toHaveBeenCalledWith({ queue_id: 'rq-custom', item_ids: ['tr-1'] }));
-    expect(onCloseDrawer).toHaveBeenCalledTimes(1);
   });
 
   it('allows adding to multiple queues sequentially', async () => {
-    const onCloseDrawer = jest.fn();
-    renderDropdown({ open: true, onCloseDrawer });
+    renderDropdown({ open: true });
 
     // Add to a custom queue.
     fireEvent.click(screen.getByRole('checkbox', { name: 'Relevance' }));
@@ -295,7 +343,16 @@ describe('AddToReviewQueueDropdown', () => {
     await waitFor(() => expect(mockAddItems).toHaveBeenCalledWith({ queue_id: 'rq-default', item_ids: ['tr-1'] }));
 
     expect(Utils.displayGlobalInfoNotification).toHaveBeenCalledTimes(2);
-    expect(onCloseDrawer).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports opening and closing the new queue dialog', () => {
+    const onDialogOpenChange = jest.fn();
+    renderDropdown({ open: true, onDialogOpenChange });
+
+    fireEvent.click(screen.getByText('New queue'));
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss new queue' }));
+
+    expect(onDialogOpenChange.mock.calls).toEqual([[true], [false]]);
   });
 
   it('hides the New-queue link for a READ-only user', () => {

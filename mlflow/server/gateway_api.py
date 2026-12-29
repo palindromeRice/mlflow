@@ -6,19 +6,23 @@ rather than from a static YAML configuration file. It integrates the AI Gateway
 functionality directly into the MLflow tracking server.
 """
 
+import asyncio
 import functools
 import io
 import json
 import logging
+import re
 import sys
 import time
 from collections.abc import AsyncIterable, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from mlflow.entities.gateway_endpoint import GatewayModelLinkageType
+from mlflow.entities.gateway_guardrail import GuardrailStage
 from mlflow.environment_variables import (
     MLFLOW_ENABLE_AI_GATEWAY,
     MLFLOW_GATEWAY_MAX_DECOMPRESSED_REQUEST_SIZE,
@@ -46,6 +50,7 @@ from mlflow.gateway.config import (
 from mlflow.gateway.constants import (
     GATEWAY_DISABLED_MESSAGE,
     MLFLOW_GATEWAY_CALLER_HEADER,
+    SYSTEM_ONE_CHAT_ROUTE_REJECTION_DETAIL,
     GatewayCaller,
 )
 from mlflow.gateway.guardrail_utils import (
@@ -68,7 +73,7 @@ from mlflow.gateway.providers.base import (
     PassthroughAction,
     TrafficRouteProvider,
 )
-from mlflow.gateway.providers.utils import provider_call_duration_ms
+from mlflow.gateway.providers.utils import provider_call_duration_ms, validate_proxy_path
 from mlflow.gateway.schemas import chat, embeddings, models
 from mlflow.gateway.ssrf import upstream_ssrf_protection
 from mlflow.gateway.tracing_utils import (
@@ -77,8 +82,9 @@ from mlflow.gateway.tracing_utils import (
     aggregate_gemini_stream_generate_content_chunks,
     aggregate_openai_responses_stream_chunks,
     maybe_traced_gateway_call,
+    openai_responses_stream_status,
 )
-from mlflow.gateway.utils import safe_stream, to_sse_chunk, translate_http_exception
+from mlflow.gateway.utils import safe_stream, to_sse_stream, translate_http_exception
 from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST
 from mlflow.store.tracking.abstract_store import AbstractStore
 from mlflow.store.tracking.gateway.config_resolver import get_endpoint_config
@@ -94,10 +100,18 @@ from mlflow.tracing.constant import TraceMetadataKey
 from mlflow.tracking._tracking_service.utils import _get_store
 from mlflow.types.chat import ChatCompletionRequest
 from mlflow.utils.provider_filter import is_provider_allowed, normalize_provider_name
-from mlflow.utils.validation import GATEWAY_DESTINATION_KEYS
+from mlflow.utils.validation import (
+    GATEWAY_DESTINATION_KEYS,
+    GATEWAY_VERTEX_CREDENTIAL_KEYS,
+    _load_gateway_vertex_credentials,
+)
 from mlflow.utils.workspace_context import get_request_workspace
 
 _logger = logging.getLogger(__name__)
+# OpenRouter Jev decision models route to System One. Matches an optional ``~`` prefix, the
+# ``typesafe/jev-`` namespace, and either ``latest`` or a dotted version (e.g. ``jev-1.13``),
+# while excluding chat models such as ``typesafe/jev-router``.
+_OPENROUTER_SYSTEM_ONE_MODEL_PATTERN = re.compile(r"^~?typesafe/jev-(?:latest|\d+(?:\.\d+)*)$")
 
 
 async def _ensure_gateway_enabled():
@@ -197,6 +211,35 @@ async def _get_request_body(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {e!s}")
 
 
+@asynccontextmanager
+async def _cancel_on_disconnect(request: Request):
+    """Cancel a gateway call on disconnect. Only start listening after reading the request body."""
+
+    async def listen_for_disconnect():
+        # Middleware can replay a cached body. Keep reading until the actual disconnect.
+        while True:
+            if (await request.receive())["type"] == "http.disconnect":
+                # Raising cancels the task group and gives FastAPI a response for the middleware.
+                raise HTTPException(status_code=499, detail="Client disconnected")
+
+    # Keep the provider in the handler task so its timing ContextVar updates are visible.
+    try:
+        async with asyncio.TaskGroup() as group:
+            listener = group.create_task(listen_for_disconnect())
+            try:
+                yield
+            finally:
+                listener.cancel()
+    except ExceptionGroup as exc:
+        if len(exc.exceptions) != 1:
+            raise
+        error = exc.exceptions[0]
+    else:
+        return
+    # Raise outside the handler to keep the provider's original exception chain.
+    raise error
+
+
 def _get_user_metadata(request: Request) -> dict[str, Any]:
     """
     Extract user metadata from request state for tracing.
@@ -225,6 +268,23 @@ def _get_request_username(request: Request) -> str | None:
     auth is disabled.
     """
     return getattr(request.state, "username", None)
+
+
+def _check_budget_limit(
+    store: SqlAlchemyStore,
+    endpoint_config: GatewayEndpointConfig,
+    request: Request,
+    workspace: str | None,
+) -> None:
+    """Enforce the budget policies that apply to this request (see ``check_budget_limit``)."""
+    check_budget_limit(
+        store,
+        endpoint_config,
+        workspace=workspace,
+        username=_get_request_username(request),
+        request_headers=dict(request.headers),
+        metadata=_get_user_metadata(request),
+    )
 
 
 def _record_gateway_invocation(invocation_type: GatewayInvocationType) -> Callable[..., Any]:
@@ -338,6 +398,37 @@ def _build_openai_compatible_config(model_config: "GatewayModelConfig"):
     )
 
 
+def _resolve_stored_vertex_credential(value: Any, key: str) -> str:
+    """Validate one stored Vertex AI service account key and return it as inline JSON.
+
+    Secrets stored before write-time validation existed are checked here too. Providers would
+    otherwise read a file path or send the key's token request to its ``token_uri`` themselves,
+    so they only receive the validated JSON. YAML gateway and client-side configurations are
+    operator-owned and don't pass through here.
+    """
+    try:
+        info = _load_gateway_vertex_credentials(value, repr(key))
+    except MlflowException as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"The endpoint's secret is invalid: {e.message}. Store a service account key "
+            "JSON in the secret's secret_value, or set its auth mode to 'default_chain' to use "
+            "the server's Application Default Credentials.",
+        ) from None
+    return json.dumps(info)
+
+
+def _resolve_stored_vertex_credentials(config: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``config`` with each Vertex AI service account key resolved by
+    ``_resolve_stored_vertex_credential``.
+    """
+    resolved = dict(config)
+    for key in sorted(GATEWAY_VERTEX_CREDENTIAL_KEYS & set(config)):
+        if config[key]:
+            resolved[key] = _resolve_stored_vertex_credential(config[key], key)
+    return resolved
+
+
 def _build_endpoint_config(
     endpoint_name: str,
     model_config: GatewayModelConfig,
@@ -359,6 +450,7 @@ def _build_endpoint_config(
 
     Raises:
         MlflowException: If provider configuration is invalid.
+        HTTPException: With status 502 if a stored Vertex AI service account key is invalid.
     """
     provider_name = model_config.provider
     if not is_provider_allowed(provider_name):
@@ -419,13 +511,19 @@ def _build_endpoint_config(
             mistral_api_key=model_config.secret_value.get(_AuthConfigKey.API_KEY),
         )
     elif model_config.provider == Provider.TYPESAFE:
-        provider_config = TypeSafeConfig(
-            typesafe_api_key=model_config.secret_value.get(_AuthConfigKey.API_KEY),
-        )
+        typesafe_config = {
+            "typesafe_api_key": model_config.secret_value.get(_AuthConfigKey.API_KEY),
+        }
+        if model_config.auth_config and _AuthConfigKey.API_BASE in model_config.auth_config:
+            typesafe_config["typesafe_api_base"] = model_config.auth_config[_AuthConfigKey.API_BASE]
+        provider_config = TypeSafeConfig(**typesafe_config)
     elif model_config.provider == Provider.GEMINI:
-        provider_config = GeminiConfig(
-            gemini_api_key=model_config.secret_value.get(_AuthConfigKey.API_KEY),
-        )
+        gemini_config = {
+            "gemini_api_key": model_config.secret_value.get(_AuthConfigKey.API_KEY),
+        }
+        if model_config.auth_config and _AuthConfigKey.API_BASE in model_config.auth_config:
+            gemini_config["gemini_api_base"] = model_config.auth_config[_AuthConfigKey.API_BASE]
+        provider_config = GeminiConfig(**gemini_config)
     elif model_config.provider in {
         Provider.GROQ,
         Provider.DEEPSEEK,
@@ -445,19 +543,47 @@ def _build_endpoint_config(
             portkey_config=model_config.secret_value.get("portkey_config"),
             provider_api_key=model_config.secret_value.get("provider_api_key"),
         )
+    elif model_config.provider == "sap":
+        auth_config = model_config.auth_config or {}
+        auth_url = auth_config.get("auth_url")
+        service_key = json.dumps({
+            "clientid": auth_config.get("client_id"),
+            "clientsecret": model_config.secret_value.get("client_secret"),
+            "url": auth_url,
+            "serviceurls": {"AI_API_URL": auth_config.get(_AuthConfigKey.API_BASE)},
+        })
+        provider_config = LiteLLMConfig(
+            litellm_provider="sap",
+            litellm_auth_config={"api_key": service_key},
+        )
+        model_config.provider = Provider.LITELLM
     elif normalize_provider_name(model_config.provider) == Provider.DATABRICKS:
         from mlflow.gateway.providers.databricks import DatabricksConfig
 
         auth_config = model_config.auth_config or {}
         auth_mode = auth_config.get(_AuthConfigKey.AUTH_MODE, "pat_token")
-        config_kwargs = {}
-        if api_base := auth_config.get(_AuthConfigKey.API_BASE):
-            config_kwargs["host"] = api_base
+        config_kwargs = {"host": auth_config.get(_AuthConfigKey.API_BASE)}
         if auth_mode == "oauth_m2m":
             config_kwargs["client_id"] = auth_config.get("client_id")
             config_kwargs["client_secret"] = model_config.secret_value.get("client_secret")
         else:
             config_kwargs["token"] = model_config.secret_value.get(_AuthConfigKey.API_KEY)
+        # The Databricks SDK fills any host or credential that is not passed from the server's
+        # own environment or ~/.databrickscfg, so the secret must carry all of them.
+        stored_names = {"host": _AuthConfigKey.API_BASE, "token": _AuthConfigKey.API_KEY}
+        if missing := [
+            stored_names.get(name, name) for name, value in config_kwargs.items() if not value
+        ]:
+            raise MlflowException.invalid_parameter_value(
+                f"The Databricks secret for model '{model_config.model_name}' (model definition "
+                f"'{model_config.model_definition_id}') on endpoint '{endpoint_name}' is missing "
+                f"{', '.join(map(repr, missing))} for auth mode '{auth_mode}'. Store the "
+                "workspace URL and credential in the secret: the gateway does not fall back "
+                "to the server's Databricks configuration."
+            )
+        # Pin the SDK to the secret's auth mode so server settings such as
+        # DATABRICKS_AUTH_TYPE can't make the SDK pick the server's credential over the stored one.
+        config_kwargs["auth_type"] = "oauth-m2m" if auth_mode == "oauth_m2m" else "pat"
         provider_config = DatabricksConfig(**config_kwargs)
         model_config.provider = Provider.DATABRICKS
     elif normalize_provider_name(model_config.provider) == Provider.BEDROCK:
@@ -496,10 +622,21 @@ def _build_endpoint_config(
         model_config.provider = Provider.BEDROCK
     elif model_config.provider == Provider.VERTEX_AI:
         auth_config = model_config.auth_config or {}
+        # default_chain uses the server's Application Default Credentials, so ignore any
+        # service account JSON left over from a previous auth mode
+        vertex_credentials = (
+            None
+            if auth_config.get(_AuthConfigKey.AUTH_MODE) == "default_chain"
+            else model_config.secret_value.get("vertex_credentials")
+        )
+        if vertex_credentials:
+            vertex_credentials = _resolve_stored_vertex_credential(
+                vertex_credentials, "vertex_credentials"
+            )
         provider_config = VertexAIConfig(
             vertex_project=auth_config.get("vertex_project"),
             vertex_location=auth_config.get("vertex_location"),
-            vertex_credentials=model_config.secret_value.get("vertex_credentials"),
+            vertex_credentials=vertex_credentials,
             vertex_anthropic_betas=auth_config.get("vertex_anthropic_betas"),
         )
     else:
@@ -510,18 +647,27 @@ def _build_endpoint_config(
         # Merge auth_config with secret_value (secret_value contains api_key and other secrets).
         # api_base is validated on auth_config at write time, so the encrypted, unvalidated
         # secret map must never be allowed to override it.
-        secret_value = {
-            k: v for k, v in model_config.secret_value.items() if k != _AuthConfigKey.API_BASE
-        }
+        # default_chain modes (e.g. SageMaker) resolve credentials from the server environment,
+        # so ignore any secrets left over from a previous auth mode. Older secrets can also keep
+        # a Vertex AI service account key in auth_config, which LiteLLM would prefer over the
+        # server's Application Default Credentials.
+        if auth_config.get(_AuthConfigKey.AUTH_MODE) == "default_chain":
+            secret_value = {}
+            auth_config = {
+                k: v for k, v in auth_config.items() if k not in GATEWAY_VERTEX_CREDENTIAL_KEYS
+            }
+        else:
+            secret_value = {
+                k: v for k, v in model_config.secret_value.items() if k != _AuthConfigKey.API_BASE
+            }
         litellm_config = {
             "litellm_provider": original_provider,
-            "litellm_auth_config": auth_config | secret_value,
+            "litellm_auth_config": _resolve_stored_vertex_credentials(auth_config | secret_value),
         }
         provider_config = LiteLLMConfig(**litellm_config)
         model_config.provider = Provider.LITELLM
 
-    # Build and return EndpointConfig
-    return EndpointConfig(
+    config = EndpointConfig(
         name=endpoint_name,
         endpoint_type=endpoint_type,
         model={
@@ -530,6 +676,9 @@ def _build_endpoint_config(
             "config": provider_config.model_dump(),
         },
     )
+    # Gateway clients expect the final usage chunk even when the endpoint stores no traces.
+    config._include_stream_usage = True
+    return config
 
 
 def _create_provider(
@@ -578,7 +727,7 @@ def _create_provider(
                 endpoint_type=endpoint_type,
             )
             configs.append(gateway_endpoint_config)
-            weights.append(int(model_config.weight * 100))  # Convert to percentage
+            weights.append(model_config.weight)
 
         primary_provider = TrafficRouteProvider(
             configs=configs,
@@ -615,17 +764,17 @@ def _create_provider(
             key=lambda m: m.fallback_order if m.fallback_order is not None else float("inf")
         )
 
-        fallback_providers = [
-            get_provider(model_config.provider)(
-                _build_endpoint_config(
-                    endpoint_name=endpoint_config.endpoint_name,
-                    model_config=model_config,
-                    endpoint_type=endpoint_type,
-                ),
-                enable_tracing=enable_tracing,
+        fallback_providers = []
+        for model_config in fallback_models:
+            # _build_endpoint_config rewrites model_config.provider (e.g. to LiteLLM for
+            # providers without a native config), so it must run before the provider lookup
+            gateway_endpoint_config = _build_endpoint_config(
+                endpoint_config.endpoint_name, model_config, endpoint_type
             )
-            for model_config in fallback_models
-        ]
+            provider_class = get_provider(model_config.provider)
+            fallback_providers.append(
+                provider_class(gateway_endpoint_config, enable_tracing=enable_tracing)
+            )
 
         max_attempts = endpoint_config.fallback_config.max_attempts or len(fallback_models)
 
@@ -654,8 +803,9 @@ def _enable_upstream_ssrf_protection(
     so typed routes leave them alone.
     """
     if raw_proxy or any(
-        model.auth_config and any(model.auth_config.get(key) for key in GATEWAY_DESTINATION_KEYS)
+        config and any(config.get(key) for key in GATEWAY_DESTINATION_KEYS)
         for model in endpoint_config.models
+        for config in (model.auth_config, model.secret_value)
     ):
         upstream_ssrf_protection.set(True)
 
@@ -665,6 +815,9 @@ def _create_provider_from_endpoint_name(
     endpoint_name: str,
     endpoint_type: EndpointType,
     enable_tracing: bool = True,
+    *,
+    system_one_route: bool = False,
+    endpoint_config: GatewayEndpointConfig | None = None,
 ) -> tuple[BaseProvider, GatewayEndpointConfig]:
     """
     Create a provider from an endpoint name.
@@ -673,15 +826,22 @@ def _create_provider_from_endpoint_name(
         store: The SQLAlchemy store instance.
         endpoint_name: The endpoint name.
         endpoint_type: Endpoint type (chat or embeddings).
-        enable_tracing: If True, enables MLflow tracing for provider calls.
+        enable_tracing: Whether to trace provider calls when endpoint usage tracking is enabled.
+        system_one_route: Whether the provider is being created for the System One route.
+        endpoint_config: The endpoint's config if the caller already resolved it in this
+            request, so it isn't resolved (and its tracing settings checked) a second time.
 
     Returns:
         Tuple of (provider instance, endpoint config)
     """
-    endpoint_config = get_endpoint_config(endpoint_name=endpoint_name, store=store)
+    if endpoint_config is None:
+        endpoint_config = get_endpoint_config(endpoint_name=endpoint_name, store=store)
+    _validate_system_one_endpoint(endpoint_config, system_one_route=system_one_route)
     _enable_upstream_ssrf_protection(endpoint_config)
     return _create_provider(
-        endpoint_config, endpoint_type, enable_tracing=enable_tracing
+        endpoint_config,
+        endpoint_type,
+        enable_tracing=enable_tracing and endpoint_config.usage_tracking,
     ), endpoint_config
 
 
@@ -726,6 +886,46 @@ def _get_guardrails_and_auth(
     return guardrails, extract_auth_headers(headers)
 
 
+def _supports_system_one(provider: str, model_name: str) -> bool:
+    return provider == Provider.TYPESAFE or (
+        provider == Provider.OPENROUTER
+        and _OPENROUTER_SYSTEM_ONE_MODEL_PATTERN.match(model_name) is not None
+    )
+
+
+def _validate_system_one_endpoint(
+    endpoint_config: GatewayEndpointConfig, *, system_one_route: bool
+) -> None:
+    # Covers every mapping on the endpoint -- primary and fallbacks alike -- so the checks
+    # below reason about all of them, not just the primary.
+    supported = [
+        _supports_system_one(model.provider, model.model_name) for model in endpoint_config.models
+    ]
+
+    if system_one_route:
+        if not any(supported):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Gateway endpoint does not use a System One model. Use a TypeSafe or "
+                    "OpenRouter Jev decision model."
+                ),
+            )
+        if not all(supported):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "System One endpoints cannot mix System One and chat models. Every "
+                    "primary and fallback model must support System One."
+                ),
+            )
+    elif any(supported):
+        raise HTTPException(
+            status_code=400,
+            detail=SYSTEM_ONE_CHAT_ROUTE_REJECTION_DETAIL,
+        )
+
+
 @gateway_router.post("/{endpoint_name}/mlflow/invocations", response_model=None)
 @translate_http_exception
 @_record_gateway_invocation(GatewayInvocationType.MLFLOW_INVOCATIONS)
@@ -747,9 +947,7 @@ async def invocations(endpoint_name: str, request: Request):
     _validate_store(store)
     endpoint_config = get_endpoint_config(endpoint_name=endpoint_name, store=store)
     _set_gateway_telemetry_state(request, endpoint_config)
-    check_budget_limit(
-        store, endpoint_config, workspace=workspace, username=_get_request_username(request)
-    )
+    _check_budget_limit(store, endpoint_config, request, workspace)
     guardrails, auth_headers = _get_guardrails_and_auth(store, endpoint_config, request)
 
     # Detect request type based on payload structure
@@ -762,7 +960,7 @@ async def invocations(endpoint_name: str, request: Request):
             raise HTTPException(status_code=400, detail=f"Invalid chat payload: {e!s}")
 
         provider, endpoint_config = _create_provider_from_endpoint_name(
-            store, endpoint_name, endpoint_type
+            store, endpoint_name, endpoint_type, endpoint_config=endpoint_config
         )
 
         if payload.stream:
@@ -777,7 +975,7 @@ async def invocations(endpoint_name: str, request: Request):
                     payload.model_dump(),
                     auth_headers=auth_headers,
                     usage_tracking=endpoint_config.usage_tracking,
-                    payload_schema=ChatCompletionRequest.model_json_schema(),
+                    payload_model=ChatCompletionRequest,
                 )
                 async for chunk in provider.chat_stream(chat.RequestPayload(**request_dict)):
                     yield chunk
@@ -797,11 +995,12 @@ async def invocations(endpoint_name: str, request: Request):
                 ),
             )(payload)
             return StreamingResponse(
-                safe_stream(to_sse_chunk(chunk.model_dump_json()) async for chunk in stream),
+                safe_stream(to_sse_stream(stream)),
                 media_type="text/event-stream",
             )
         else:
 
+            @_cancel_on_disconnect(request)
             async def _guarded_chat(
                 payload: chat.RequestPayload,
             ) -> chat.ResponsePayload:
@@ -810,7 +1009,7 @@ async def invocations(endpoint_name: str, request: Request):
                     payload.model_dump(),
                     auth_headers=auth_headers,
                     usage_tracking=endpoint_config.usage_tracking,
-                    payload_schema=ChatCompletionRequest.model_json_schema(),
+                    payload_model=ChatCompletionRequest,
                 )
                 modified_payload = chat.RequestPayload(**request_dict)
                 response = await provider.chat(modified_payload)
@@ -848,22 +1047,39 @@ async def invocations(endpoint_name: str, request: Request):
             raise HTTPException(status_code=400, detail=f"Invalid embeddings payload: {e!s}")
 
         provider, endpoint_config = _create_provider_from_endpoint_name(
-            store, endpoint_name, endpoint_type
+            store, endpoint_name, endpoint_type, endpoint_config=endpoint_config
         )
 
-        return await maybe_traced_gateway_call(
-            provider.embeddings,
-            endpoint_config,
-            user_metadata,
-            request_headers=headers,
-            request_type=GatewayRequestType.UNIFIED_EMBEDDINGS,
-            on_complete=make_budget_on_complete(
-                store,
-                workspace,
-                endpoint_id=endpoint_config.endpoint_id,
-                username=_get_request_username(request),
-            ),
-        )(payload)
+        @_cancel_on_disconnect(request)
+        async def _guarded_embeddings(
+            payload: embeddings.RequestPayload,
+        ) -> embeddings.ResponsePayload:
+            request_dict = await run_pre_llm_guardrails(
+                guardrails,
+                payload.model_dump(),
+                auth_headers=auth_headers,
+                usage_tracking=endpoint_config.usage_tracking,
+            )
+            # Post-LLM guardrails are skipped for embeddings: responses are float vectors
+            # that content judges cannot meaningfully evaluate.
+            return await provider.embeddings(embeddings.RequestPayload(**request_dict))
+
+        try:
+            return await maybe_traced_gateway_call(
+                _guarded_embeddings,
+                endpoint_config,
+                user_metadata,
+                request_headers=headers,
+                request_type=GatewayRequestType.UNIFIED_EMBEDDINGS,
+                on_complete=make_budget_on_complete(
+                    store,
+                    workspace,
+                    endpoint_id=endpoint_config.endpoint_id,
+                    username=_get_request_username(request),
+                ),
+            )(payload)
+        except GuardrailViolation as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
     else:
         raise HTTPException(
@@ -906,10 +1122,14 @@ async def chat_completions(request: Request):
         store, endpoint_name, EndpointType.LLM_V1_CHAT
     )
     _set_gateway_telemetry_state(request, endpoint_config)
-    check_budget_limit(
-        store, endpoint_config, workspace=workspace, username=_get_request_username(request)
-    )
+    _check_budget_limit(store, endpoint_config, request, workspace)
     guardrails, auth_headers = _get_guardrails_and_auth(store, endpoint_config, request)
+
+    if request.headers.get("prefer") == "mlflow-chat-streaming":
+        # Choose the response format using the same guardrails as the completion.
+        body["stream"] = provider.supports_chat_streaming and not any(
+            guardrail.stage == GuardrailStage.AFTER for guardrail in guardrails
+        )
 
     try:
         payload = chat.RequestPayload(**body)
@@ -928,7 +1148,7 @@ async def chat_completions(request: Request):
                 payload.model_dump(),
                 auth_headers=auth_headers,
                 usage_tracking=endpoint_config.usage_tracking,
-                payload_schema=ChatCompletionRequest.model_json_schema(),
+                payload_model=ChatCompletionRequest,
             )
             async for chunk in provider.chat_stream(chat.RequestPayload(**request_dict)):
                 yield chunk
@@ -948,11 +1168,12 @@ async def chat_completions(request: Request):
             ),
         )(payload)
         return StreamingResponse(
-            safe_stream(to_sse_chunk(chunk.model_dump_json()) async for chunk in stream),
+            safe_stream(to_sse_stream(stream)),
             media_type="text/event-stream",
         )
     else:
 
+        @_cancel_on_disconnect(request)
         async def _guarded_chat(
             payload: chat.RequestPayload,
         ) -> chat.ResponsePayload:
@@ -961,7 +1182,7 @@ async def chat_completions(request: Request):
                 payload.model_dump(),
                 auth_headers=auth_headers,
                 usage_tracking=endpoint_config.usage_tracking,
-                payload_schema=ChatCompletionRequest.model_json_schema(),
+                payload_model=ChatCompletionRequest,
             )
             modified_payload = chat.RequestPayload(**request_dict)
             response = await provider.chat(modified_payload)
@@ -1053,9 +1274,7 @@ async def openai_passthrough_chat(request: Request):
         store, endpoint_name, EndpointType.LLM_V1_CHAT
     )
     _set_gateway_telemetry_state(request, endpoint_config)
-    check_budget_limit(
-        store, endpoint_config, workspace=workspace, username=_get_request_username(request)
-    )
+    _check_budget_limit(store, endpoint_config, request, workspace)
     guardrails, auth_headers = _get_guardrails_and_auth(store, endpoint_config, request)
 
     if body.get("stream", False):
@@ -1090,6 +1309,7 @@ async def openai_passthrough_chat(request: Request):
             safe_stream(traced_stream(body), as_bytes=True), media_type="text/event-stream"
         )
 
+    @_cancel_on_disconnect(request)
     async def _guarded_passthrough(body: dict[str, Any]) -> dict[str, Any]:
         body = await run_pre_llm_guardrails(
             guardrails,
@@ -1157,39 +1377,41 @@ async def openai_passthrough_embeddings(request: Request):
         store, endpoint_name, EndpointType.LLM_V1_EMBEDDINGS
     )
     _set_gateway_telemetry_state(request, endpoint_config)
-    check_budget_limit(
-        store, endpoint_config, workspace=workspace, username=_get_request_username(request)
-    )
+    _check_budget_limit(store, endpoint_config, request, workspace)
     guardrails, auth_headers = _get_guardrails_and_auth(store, endpoint_config, request)
 
-    try:
+    # Guardrails run inside the traced call, as on the other routes, so their spans nest
+    # under the gateway span and follow the endpoint's tracing mode (e.g. exclude_content).
+    @_cancel_on_disconnect(request)
+    async def _guarded_passthrough(body: dict[str, Any]) -> dict[str, Any]:
         body = await run_pre_llm_guardrails(
             guardrails,
             body,
             auth_headers=auth_headers,
             usage_tracking=endpoint_config.usage_tracking,
         )
+        # Post-LLM guardrails are skipped for embeddings: responses are float vectors
+        # that content judges cannot meaningfully evaluate.
+        return await provider.passthrough(
+            action=PassthroughAction.OPENAI_EMBEDDINGS, payload=body, headers=headers
+        )
+
+    try:
+        return await maybe_traced_gateway_call(
+            _guarded_passthrough,
+            endpoint_config,
+            user_metadata,
+            request_headers=headers,
+            request_type=GatewayRequestType.PASSTHROUGH_MODEL_OPENAI_EMBEDDINGS,
+            on_complete=make_budget_on_complete(
+                store,
+                workspace,
+                endpoint_id=endpoint_config.endpoint_id,
+                username=_get_request_username(request),
+            ),
+        )(body)
     except GuardrailViolation as e:
         raise HTTPException(status_code=400, detail=str(e))
-
-    traced_passthrough = maybe_traced_gateway_call(
-        provider.passthrough,
-        endpoint_config,
-        user_metadata,
-        request_headers=headers,
-        request_type=GatewayRequestType.PASSTHROUGH_MODEL_OPENAI_EMBEDDINGS,
-        on_complete=make_budget_on_complete(
-            store,
-            workspace,
-            endpoint_id=endpoint_config.endpoint_id,
-            username=_get_request_username(request),
-        ),
-    )
-    # Post-LLM guardrails are skipped for embeddings: responses are float vectors
-    # that content judges cannot meaningfully evaluate.
-    return await traced_passthrough(
-        action=PassthroughAction.OPENAI_EMBEDDINGS, payload=body, headers=headers
-    )
 
 
 @gateway_router.post(PASSTHROUGH_ROUTES[PassthroughAction.TYPESAFE_SYSTEM_ONE], response_model=None)
@@ -1217,20 +1439,13 @@ async def typesafe_passthrough_system_one(request: Request):
     # DB-backed endpoints have no task type. This placeholder only constructs the
     # provider configuration; System One bypasses the unified chat schema.
     provider, endpoint_config = _create_provider_from_endpoint_name(
-        store, endpoint_name, EndpointType.LLM_V1_CHAT
+        store, endpoint_name, EndpointType.LLM_V1_CHAT, system_one_route=True
     )
-    if any(model.provider != Provider.TYPESAFE for model in endpoint_config.models):
-        raise HTTPException(
-            status_code=400,
-            detail="TypeSafe System One requires all endpoint models, including fallbacks, "
-            "to use the TypeSafe provider.",
-        )
     _set_gateway_telemetry_state(request, endpoint_config)
-    check_budget_limit(
-        store, endpoint_config, workspace=workspace, username=_get_request_username(request)
-    )
+    _check_budget_limit(store, endpoint_config, request, workspace)
     guardrails, auth_headers = _get_guardrails_and_auth(store, endpoint_config, request)
 
+    @_cancel_on_disconnect(request)
     async def _guarded_passthrough(body: dict[str, Any]) -> dict[str, Any]:
         body = await run_pre_llm_guardrails(
             guardrails,
@@ -1296,11 +1511,10 @@ async def _openai_responses_passthrough_unary(
         store, endpoint_name, EndpointType.LLM_V1_CHAT
     )
     _set_gateway_telemetry_state(request, endpoint_config)
-    check_budget_limit(
-        store, endpoint_config, workspace=workspace, username=_get_request_username(request)
-    )
+    _check_budget_limit(store, endpoint_config, request, workspace)
     guardrails, auth_headers = _get_guardrails_and_auth(store, endpoint_config, request)
 
+    @_cancel_on_disconnect(request)
     async def _guarded_passthrough(body: dict[str, Any]) -> dict[str, Any]:
         body = await run_pre_llm_guardrails(
             guardrails,
@@ -1374,9 +1588,7 @@ async def openai_passthrough_responses(request: Request):
             store, endpoint_name, EndpointType.LLM_V1_CHAT
         )
         _set_gateway_telemetry_state(request, endpoint_config)
-        check_budget_limit(
-            store, endpoint_config, workspace=workspace, username=_get_request_username(request)
-        )
+        _check_budget_limit(store, endpoint_config, request, workspace)
         guardrails, auth_headers = _get_guardrails_and_auth(store, endpoint_config, request)
 
         async def _guarded_stream(body: dict[str, Any]):
@@ -1397,6 +1609,7 @@ async def openai_passthrough_responses(request: Request):
             endpoint_config,
             user_metadata,
             output_reducer=aggregate_openai_responses_stream_chunks,
+            stream_status_resolver=openai_responses_stream_status,
             request_headers=headers,
             request_type=GatewayRequestType.PASSTHROUGH_MODEL_OPENAI_RESPONSES,
             on_complete=make_budget_on_complete(
@@ -1497,9 +1710,7 @@ async def anthropic_passthrough_messages(request: Request):
         store, endpoint_name, EndpointType.LLM_V1_CHAT
     )
     _set_gateway_telemetry_state(request, endpoint_config)
-    check_budget_limit(
-        store, endpoint_config, workspace=workspace, username=_get_request_username(request)
-    )
+    _check_budget_limit(store, endpoint_config, request, workspace)
     guardrails, auth_headers = _get_guardrails_and_auth(store, endpoint_config, request)
 
     if body.get("stream", False):
@@ -1533,9 +1744,11 @@ async def anthropic_passthrough_messages(request: Request):
             message_format="anthropic",
         )
         return StreamingResponse(
-            safe_stream(traced_stream(body), as_bytes=True), media_type="text/event-stream"
+            safe_stream(traced_stream(body), as_bytes=True, message_format="anthropic"),
+            media_type="text/event-stream",
         )
 
+    @_cancel_on_disconnect(request)
     async def _guarded_passthrough(body: dict[str, Any]) -> dict[str, Any]:
         body = await run_pre_llm_guardrails(
             guardrails,
@@ -1608,11 +1821,10 @@ async def gemini_passthrough_generate_content(endpoint_name: str, request: Reque
         store, endpoint_name, EndpointType.LLM_V1_CHAT
     )
     _set_gateway_telemetry_state(request, endpoint_config)
-    check_budget_limit(
-        store, endpoint_config, workspace=workspace, username=_get_request_username(request)
-    )
+    _check_budget_limit(store, endpoint_config, request, workspace)
     guardrails, auth_headers = _get_guardrails_and_auth(store, endpoint_config, request)
 
+    @_cancel_on_disconnect(request)
     async def _guarded_passthrough(body: dict[str, Any]) -> dict[str, Any]:
         body = await run_pre_llm_guardrails(
             guardrails,
@@ -1685,9 +1897,7 @@ async def gemini_passthrough_stream_generate_content(endpoint_name: str, request
         store, endpoint_name, EndpointType.LLM_V1_CHAT
     )
     _set_gateway_telemetry_state(request, endpoint_config)
-    check_budget_limit(
-        store, endpoint_config, workspace=workspace, username=_get_request_username(request)
-    )
+    _check_budget_limit(store, endpoint_config, request, workspace)
     guardrails, auth_headers = _get_guardrails_and_auth(store, endpoint_config, request)
 
     # Post-LLM guardrails are not applied to streaming responses.
@@ -1750,6 +1960,9 @@ async def raw_proxy(endpoint_name: str, path: str, request: Request):
             "messages": [{"role": "user", "content": "Hello"}]
         }
     """
+    # Reject before guardrails run or the provider is dispatched, so a rejected path never
+    # incurs judge charges and every provider returns the same error.
+    validate_proxy_path(path)
     body = await _get_request_body(request)
     user_metadata = _get_user_metadata(request)
     store = _get_store()
@@ -1769,9 +1982,7 @@ async def raw_proxy(endpoint_name: str, path: str, request: Request):
     # The caller controls the upstream path here, so guard even provider-default base URLs.
     _enable_upstream_ssrf_protection(endpoint_config, raw_proxy=True)
     _set_gateway_telemetry_state(request, endpoint_config)
-    check_budget_limit(
-        store, endpoint_config, workspace=workspace, username=_get_request_username(request)
-    )
+    _check_budget_limit(store, endpoint_config, request, workspace)
     guardrails, auth_headers = _get_guardrails_and_auth(store, endpoint_config, request)
 
     # _do_proxy is always an async generator so maybe_traced_gateway_call can wrap it
@@ -1780,33 +1991,31 @@ async def raw_proxy(endpoint_name: str, path: str, request: Request):
     # non-streaming responses it yields a single dict.  The route handler peeks at
     # the first item to decide how to respond to the client.
     async def _do_proxy(body: dict[str, Any]):
-        try:
-            body = await run_pre_llm_guardrails(
-                guardrails,
-                body,
-                auth_headers=auth_headers,
-                usage_tracking=endpoint_config.usage_tracking,
-            )
-        except GuardrailViolation as e:
-            raise HTTPException(status_code=400, detail=str(e))
-
-        result = await provider.proxy(path, body, headers)
-
-        if isinstance(result, AsyncIterable):
-            # Post-LLM guardrails are not applied to streaming responses.
-            async for chunk in result:
-                yield chunk
-        else:
+        # Stop listening before we yield control to the streaming response.
+        async with _cancel_on_disconnect(request):
             try:
-                result = await run_post_llm_guardrails_passthrough(
+                body = await run_pre_llm_guardrails(
                     guardrails,
                     body,
-                    result,
                     auth_headers=auth_headers,
                     usage_tracking=endpoint_config.usage_tracking,
                 )
+                result = await provider.proxy(path, body, headers)
+                if not isinstance(result, AsyncIterable):
+                    result = await run_post_llm_guardrails_passthrough(
+                        guardrails,
+                        body,
+                        result,
+                        auth_headers=auth_headers,
+                        usage_tracking=endpoint_config.usage_tracking,
+                    )
             except GuardrailViolation as e:
                 raise HTTPException(status_code=400, detail=str(e))
+
+        if isinstance(result, AsyncIterable):
+            async for chunk in result:
+                yield chunk
+        else:
             yield result
 
     traced_proxy = maybe_traced_gateway_call(
@@ -1840,4 +2049,8 @@ async def raw_proxy(endpoint_name: str, path: str, request: Request):
         return StreamingResponse(
             safe_stream(_prepend(first, gen), as_bytes=True), media_type="text/event-stream"
         )
+    # A non-streaming body is the only item. Run the generator to its end so that the trace is
+    # completed and the budget cost is recorded.
+    async for _ in gen:
+        pass
     return first
