@@ -145,13 +145,19 @@ def test_predict(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "payload",
+    ("payload", "expected"),
     [
-        {"inputs": [[1, 2], [3, 4]]},
-        {"instances": [[1, 2], [3, 4]]},
-        {"inputs": [[[1, 2], [3, 4]]]},
-        {"inputs": {"features": [[1, 2], [3, 4]], "weights": [0.5, 1.0]}},
-        {"instances": [{"features": [1, 2]}, {"features": [3, 4]}]},
+        ({"inputs": [[1, 2], [3, 4]]}, [[1, 2], [3, 4]]),
+        ({"instances": [[1, 2], [3, 4]]}, [[1, 2], [3, 4]]),
+        ({"inputs": [[[1, 2], [3, 4]]]}, [[[1, 2], [3, 4]]]),
+        (
+            {"inputs": {"features": [[1, 2], [3, 4]], "weights": [0.5, 1.0]}},
+            {"features": [[1, 2], [3, 4]], "weights": [0.5, 1.0]},
+        ),
+        (
+            {"instances": [{"features": [1, 2]}, {"features": [3, 4]}]},
+            {"features": [[1, 2], [3, 4]]},
+        ),
     ],
 )
 @pytest.mark.skipif(
@@ -161,7 +167,7 @@ def test_predict(tmp_path):
 @pytest.mark.parametrize(
     ("use_endpoint", "legacy_client"), [(False, False), (True, False), (False, True)]
 )
-def test_predict_tensor_input(tmp_path, payload, use_endpoint, legacy_client):
+def test_predict_tensor_input(tmp_path, payload, expected, use_endpoint, legacy_client):
     import numpy as np
 
     input_path = tmp_path / "input.json"
@@ -196,15 +202,14 @@ def test_predict_tensor_input(tmp_path, payload, use_endpoint, legacy_client):
     assert name == (None if use_endpoint else f_name)
     expected_kwargs = {} if legacy_client else {"endpoint": f_name if use_endpoint else None}
     assert client.predict.call_args.kwargs == expected_kwargs
-    if isinstance(inputs, dict):
-        expected = payload.get("inputs") or {"features": [[1, 2], [3, 4]]}
+    if isinstance(expected, dict):
         assert inputs.keys() == expected.keys()
-        for key, value in expected.items():
-            assert isinstance(inputs[key], np.ndarray)
-            np.testing.assert_array_equal(inputs[key], value)
     else:
-        assert isinstance(inputs, np.ndarray)
-        np.testing.assert_array_equal(inputs, next(iter(payload.values())))
+        inputs = {"tensor": inputs}
+        expected = {"tensor": expected}
+    for key, value in expected.items():
+        assert isinstance(inputs[key], np.ndarray)
+        np.testing.assert_array_equal(inputs[key], value)
 
 
 @pytest.mark.parametrize("payload", [{}, {"inputs": [1], "instances": [1]}, {"other": [1]}])
