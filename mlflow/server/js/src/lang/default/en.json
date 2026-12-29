@@ -19723,6 +19723,10 @@
     "defaultMessage": "Trace: {range}",
     "description": "Context chip for selected trace activity"
   },
+  "ta1ec5": {
+    "defaultMessage": "Maximum file size for preview: {maxSize}MiB",
+    "description": "Text to notify users of the maximum file size for which artifact previews are displayed"
+  },
   "ta42Qe": {
     "defaultMessage": "Active",
     "description": "Webhook status field label"

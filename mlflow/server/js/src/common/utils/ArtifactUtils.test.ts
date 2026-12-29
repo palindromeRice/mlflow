@@ -153,7 +153,7 @@ describe('bounded artifact previews', () => {
     ['text', getArtifactContent],
     ['bytes', getArtifactBytesContent],
     ['blob', getArtifactBlob],
-  ])('%s cancels a preview after 50 MiB without reading the remaining response', async (_, readArtifact) => {
+  ])('%s cancels a preview after 20 MiB without reading the remaining response', async (_, readArtifact) => {
     const { read, cancel, releaseLock } = mockArtifactStream([
       new Uint8Array([0xc2, 0xa2]),
       new Uint8Array(MAX_ARTIFACT_PREVIEW_BYTES - 1),
@@ -185,7 +185,7 @@ describe('bounded artifact previews', () => {
     expect(releaseLock).toHaveBeenCalledTimes(1);
   });
 
-  test('allows exactly 50 MiB and preserves the original binary bytes', async () => {
+  test('allows exactly 20 MiB and preserves the original binary bytes', async () => {
     const first = new Uint8Array(MAX_ARTIFACT_PREVIEW_BYTES - 1);
     first[0] = 0xff;
     const { cancel, releaseLock } = mockArtifactStream([first, new Uint8Array([0x80])]);

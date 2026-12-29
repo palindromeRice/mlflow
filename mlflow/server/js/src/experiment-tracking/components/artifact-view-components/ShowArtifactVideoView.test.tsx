@@ -65,7 +65,7 @@ describe('ShowArtifactVideoView', () => {
     expect(await screen.findByText('Loading artifact failed')).toBeInTheDocument();
     expect(getArtifact).toHaveBeenCalledTimes(1);
     expect(
-      screen.getByText('File is too large to preview. Maximum file size for preview: 50 MiB.'),
+      screen.getByText('File is too large to preview. Maximum file size for preview: 20 MiB.'),
     ).toBeInTheDocument();
     expect(screen.queryByLabelText('video')).not.toBeInTheDocument();
   });

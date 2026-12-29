@@ -7,11 +7,11 @@ export type ArtifactRequestOptions = {
   headers?: HeadersInit;
 };
 
-export const MAX_ARTIFACT_PREVIEW_BYTES = 50 * 1024 * 1024;
+export const MAX_ARTIFACT_PREVIEW_BYTES = 20 * 1024 * 1024;
 
 export class ArtifactPreviewTooLargeError extends Error {
   constructor() {
-    super('File is too large to preview. Maximum file size for preview: 50 MiB.');
+    super('File is too large to preview. Maximum file size for preview: 20 MiB.');
     this.name = 'ArtifactPreviewTooLargeError';
   }
 }

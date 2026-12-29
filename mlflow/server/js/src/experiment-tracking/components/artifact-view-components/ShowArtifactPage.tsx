@@ -19,6 +19,7 @@ import {
   VIDEO_EXTENSIONS,
   MARKDOWN_EXTENSIONS,
 } from '../../../common/utils/FileUtils';
+import { MAX_ARTIFACT_PREVIEW_BYTES } from '../../../common/utils/ArtifactUtils';
 import { getLoggedModelPathsFromTags, getLoggedTablesFromTags } from '../../../common/utils/TagUtils';
 import { MLMODEL_FILE_NAME, ONE_MB } from '../../constants';
 import ShowArtifactImageView from './ShowArtifactImageView';
@@ -40,7 +41,7 @@ import type { LoggedModelArtifactViewerProps } from './ArtifactViewComponents.ty
 import { LazyShowArtifactVideoView } from './LazyShowArtifactVideoView';
 import { LazyShowArtifactMarkdownView } from './LazyShowArtifactMarkdownView';
 
-const MAX_PREVIEW_ARTIFACT_SIZE_MB = 20;
+const MAX_PREVIEW_ARTIFACT_SIZE_MB = MAX_ARTIFACT_PREVIEW_BYTES / ONE_MB;
 
 type ShowArtifactPageProps = {
   runUuid: string;
@@ -182,9 +183,9 @@ const getFileTooLargeView = () => {
         }
         description={
           <FormattedMessage
-            // eslint-disable-next-line formatjs/enforce-default-message
-            defaultMessage={`Maximum file size for preview: ${MAX_PREVIEW_ARTIFACT_SIZE_MB}MiB`}
+            defaultMessage="Maximum file size for preview: {maxSize}MiB"
             description="Text to notify users of the maximum file size for which artifact previews are displayed"
+            values={{ maxSize: MAX_PREVIEW_ARTIFACT_SIZE_MB }}
           />
         }
       />

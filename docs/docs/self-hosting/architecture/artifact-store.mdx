@@ -340,7 +340,7 @@ UI's origin. The UI rejects artifact-service requests to another origin rather t
 credentials or dropping authentication and workspace context. The signed object-storage URLs can still
 use another origin when the storage CORS policy permits it.
 
-Artifact previews stop after receiving 50 MiB, even when the listed file size or response length is unavailable.
+Artifact previews stop after receiving 20 MiB, even when the listed file size or response length is unavailable.
 Downloads can exceed this preview limit.
 
 MLflow supports presigned URL downloads for the following storage:

@@ -20,7 +20,7 @@ describe('ShowArtifactMarkdownView', () => {
   beforeEach(async () => jest.clearAllMocks());
 
   test.each([
-    ['preview size', new ArtifactPreviewTooLargeError(), /Maximum file size for preview: 50 MiB/],
+    ['preview size', new ArtifactPreviewTooLargeError(), /Maximum file size for preview: 20 MiB/],
     ['server mode', new ErrorWrapper({ artifacts_presigned_only: true }, 403), /Reload this page to continue/],
     [
       'artifact origin',

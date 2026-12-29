@@ -18,7 +18,7 @@ const renderError = (error: unknown, description?: React.ReactNode) =>
 describe('ArtifactViewErrorState', () => {
   it('explains the runtime preview size limit', () => {
     renderError(new ArtifactPreviewTooLargeError());
-    expect(screen.getByText(/Maximum file size for preview: 50 MiB/)).toBeInTheDocument();
+    expect(screen.getByText(/Maximum file size for preview: 20 MiB/)).toBeInTheDocument();
   });
 
   it('shows a reload prompt when server artifact settings change', () => {
@@ -32,7 +32,7 @@ describe('ArtifactViewErrorState', () => {
     expect(screen.queryByText('private implementation detail')).not.toBeInTheDocument();
   });
   it.each([
-    [new ArtifactPreviewTooLargeError(), /Maximum file size for preview: 50 MiB/],
+    [new ArtifactPreviewTooLargeError(), /Maximum file size for preview: 20 MiB/],
     [new ErrorWrapper({ artifacts_presigned_only: true }, 403), /Reload this page to continue/],
     [
       new ErrorWrapper({ external_artifact_service: true, message: 'Use a same-origin artifact service.' }, 403),
