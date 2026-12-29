@@ -35,7 +35,7 @@ export const ColumnHeaderCell = ({
   const updateSearchFacets = useUpdateExperimentPageSearchFacets();
   const selectedCanonicalSortKey = canonicalSortKey;
   const intl = useIntl();
-  const { displayAbsoluteTime, setDisplayAbsoluteTime } = useExperimentViewRunsTableHeaderContext();
+  const { displayAbsoluteTime, toggleAbsoluteTime } = useExperimentViewRunsTableHeaderContext();
   const timestampToggleLabel = displayAbsoluteTime
     ? intl.formatMessage({
         defaultMessage: 'Show relative timestamps',
@@ -111,12 +111,7 @@ export const ColumnHeaderCell = ({
           aria-label={timestampToggleLabel}
           aria-pressed={displayAbsoluteTime}
           title={timestampToggleLabel}
-          onClick={() => {
-            if (!displayAbsoluteTime && column && columnApi) {
-              columnApi.setColumnWidth(column, Math.max(column.getActualWidth(), 240));
-            }
-            setDisplayAbsoluteTime(!displayAbsoluteTime);
-          }}
+          onClick={() => toggleAbsoluteTime(column, columnApi)}
         />
       )}
     </div>
