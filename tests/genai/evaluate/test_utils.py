@@ -3,6 +3,7 @@ import sys
 from typing import Any, Literal
 from unittest.mock import MagicMock, Mock, patch
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -19,9 +20,12 @@ from mlflow.genai.evaluation.utils import (
     _convert_to_eval_set,
     _deserialize_trace_column_if_needed,
     add_scorer_metadata,
+    standardize_scorer_value,
     validate_tags,
 )
+from mlflow.genai.scorers.base import SCORER_BACKEND_DATABRICKS, SCORER_BACKEND_TRACKING
 from mlflow.genai.scorers.builtin_scorers import RelevanceToQuery
+from mlflow.genai.scorers.scorer_utils import get_scorer_definition_digest
 from mlflow.tracing.constant import AssessmentMetadataKey
 from mlflow.utils.spark_utils import is_spark_connect_mode
 
@@ -57,23 +61,60 @@ def count_rows(data: Any) -> int:
 
 def test_add_scorer_metadata_for_registered_scorer():
     scorer = RelevanceToQuery(name="registered_scorer")
-    scorer._scorer_version = 3
+    scorer._set_registration_metadata(
+        backend=SCORER_BACKEND_DATABRICKS,
+        experiment_id="123",
+        sampling_config=None,
+        scorer_version=3,
+        canonical_resource_name="experiments/123/scorers/cmVnaXN0ZXJlZF9zY29yZXI/versions/3",
+        canonical_resource_name_type="databricks_scorer_version",
+    )
     feedback = Feedback(value=True, metadata={"user-key": "user-value"})
 
     add_scorer_metadata(scorer, [feedback])
 
     assert feedback.metadata == {
         "user-key": "user-value",
+        AssessmentMetadataKey.SCORER_DIGEST: get_scorer_definition_digest(scorer),
         AssessmentMetadataKey.SCORER_NAME: "registered_scorer",
         AssessmentMetadataKey.SCORER_VERSION: "3",
+        AssessmentMetadataKey.SCORER_RESOURCE_NAME: (
+            "experiments/123/scorers/cmVnaXN0ZXJlZF9zY29yZXI/versions/3"
+        ),
+        AssessmentMetadataKey.SCORER_RESOURCE_NAME_TYPE: "databricks_scorer_version",
     }
 
 
-def test_add_scorer_metadata_ignores_unregistered_scorer():
+def test_add_scorer_metadata_for_tracking_scorer_records_registration_experiment():
+    scorer = RelevanceToQuery(name="registered_scorer")
+    scorer._set_registration_metadata(
+        backend=SCORER_BACKEND_TRACKING,
+        experiment_id="123",
+        sampling_config=None,
+        scorer_version=3,
+    )
+    feedback = Feedback(value=True)
+
+    add_scorer_metadata(scorer, [feedback])
+
+    assert feedback.metadata[AssessmentMetadataKey.SCORER_EXPERIMENT_ID] == "123"
+
+
+def test_add_scorer_metadata_adds_only_the_digest_for_unregistered_scorer():
     scorer = RelevanceToQuery(name="unregistered_scorer")
     feedback = Feedback(value=True)
 
     add_scorer_metadata(scorer, [feedback])
+
+    assert feedback.metadata == {
+        AssessmentMetadataKey.SCORER_DIGEST: get_scorer_definition_digest(scorer)
+    }
+
+
+def test_add_scorer_metadata_skips_scorer_without_digest():
+    feedback = Feedback(value=True)
+
+    add_scorer_metadata(object(), [feedback])
 
     assert feedback.metadata is None
 
@@ -333,6 +374,34 @@ def test_convert_to_eval_set_with_missing_root_span():
     assert transformed_data["outputs"].iloc[1] is None
 
 
+@pytest.mark.parametrize("missing_trace", [None, float("nan")])
+@pytest.mark.parametrize("extra", [{}, {"outputs": "x"}])
+def test_convert_to_eval_set_with_missing_trace(missing_trace, extra):
+    row = {"inputs": {"question": "q"}, **extra}
+
+    data = _convert_to_eval_set(pd.DataFrame([{**row, "trace": missing_trace}]))
+
+    assert data["inputs"].iloc[0] == {"question": "q"}
+    assert data["outputs"].iloc[0] == extra.get("outputs")
+    assert "expectations" not in data.columns
+
+
+def test_convert_to_eval_set_does_not_warn_about_root_span_for_missing_trace():
+    with patch("mlflow.genai.evaluation.utils._logger.warning") as mock_warning:
+        _convert_to_eval_set([{"inputs": {"question": "q"}, "trace": None}])
+
+    mock_warning.assert_not_called()
+
+
+def test_convert_to_eval_set_keeps_explicit_values_over_trace():
+    [trace_row] = get_test_traces(type="list")
+    explicit = {"inputs": {"question": "q"}, "outputs": "x", "expectations": {}}
+
+    data = _convert_to_eval_set([trace_row | explicit])
+
+    assert data[list(explicit)].to_dict(orient="records") == [explicit]
+
+
 def test_convert_to_legacy_eval_raise_for_invalid_json_columns(spark):
     # Data with invalid `inputs` column
     df = spark.createDataFrame([
@@ -514,6 +583,37 @@ def test_scorer_receives_correct_data_with_trace_data(input_type, monkeypatch: p
     assert isinstance(trace, Trace)
 
 
+@pytest.mark.parametrize("extra", [{}, {"expectations": {"expected_response": "y"}}])
+@pytest.mark.parametrize("trace_first", [True, False])
+def test_scorer_receives_correct_data_with_mixed_trace_and_non_trace_rows(extra, trace_first):
+    row = {"inputs": {"question": "q"}, "outputs": "x", **extra}
+    sample_data = [*get_test_traces(type="list"), row]
+    if not trace_first:
+        sample_data.reverse()
+    received_args = {}
+
+    @scorer
+    def dummy_scorer(inputs, outputs, expectations):
+        received_args[inputs["question"]] = (outputs, expectations)
+        return bool(outputs)
+
+    result = mlflow.genai.evaluate(data=sample_data, scorers=[dummy_scorer])
+
+    assert received_args == {
+        "What is MLflow?": (
+            "I don't know",
+            {
+                "expected_response": "expected response for first question",
+                "expected_facts": ["fact1", "fact2"],
+                "guidelines": ["Be polite", "Be kind"],
+                "my_custom_expectation": "custom expectation for the first question",
+            },
+        ),
+        "q": ("x", extra.get("expectations", {})),
+    }
+    assert result.metrics["dummy_scorer/mean"] == 1.0
+
+
 @pytest.mark.parametrize("data_fixture", _ALL_DATA_FIXTURES)
 def test_predict_fn_receives_correct_data(data_fixture, request):
     sample_data = request.getfixturevalue(data_fixture)
@@ -660,3 +760,47 @@ def test_validate_tags_valid(tags):
 def test_validate_tags_invalid(tags, expected_error):
     with pytest.raises(MlflowException, match=expected_error):
         validate_tags(tags)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (np.bool_(True), True),
+        (np.int64(3), 3),
+        (np.float32(0.5), 0.5),
+    ],
+)
+def test_standardize_scorer_value_numpy_scalars(value, expected):
+    [feedback] = standardize_scorer_value("my_scorer", value)
+    assert feedback.name == "my_scorer"
+    assert feedback.value == expected
+    assert type(feedback.value) is type(expected)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        float("nan"),
+        np.float64("nan"),
+        Feedback(value=float("nan"), rationale="judge reply was empty"),
+        [Feedback(name="a", value=float("nan"))],
+        float("inf"),
+        float("-inf"),
+        Feedback(value=float("inf"), rationale="ratio with zero denominator"),
+    ],
+)
+def test_standardize_scorer_value_turns_nan_into_error(value):
+    [feedback] = standardize_scorer_value("my_scorer", value)
+    assert feedback.value is None
+    assert feedback.error.error_code == "INVALID_SCORER_VALUE"
+    assert feedback.feedback.error.error_code == "INVALID_SCORER_VALUE"
+
+
+def test_standardize_scorer_value_keeps_existing_error_and_numbers():
+    errored = Feedback(value=float("nan"), error="judge timed out")
+    [feedback] = standardize_scorer_value("my_scorer", errored)
+    assert feedback.error.error_message == "judge timed out"
+
+    [feedback] = standardize_scorer_value("my_scorer", 0.0)
+    assert feedback.value == 0.0
+    assert feedback.error is None

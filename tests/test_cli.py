@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 from urllib.parse import unquote, urlparse
@@ -17,11 +18,14 @@ from botocore.stub import Stubber
 from click.testing import CliRunner
 
 import mlflow
-from mlflow.cli import cli, doctor, gc, server
+from mlflow.cli import _find_model_versions_using_logged_models, cli, doctor, gc, server
 from mlflow.data import numpy_dataset
-from mlflow.entities import Metric, ViewType, Workspace
+from mlflow.entities import Metric, TraceInfo, TraceLocation, TraceState, ViewType, Workspace
+from mlflow.entities.lifecycle_stage import LifecycleStage
 from mlflow.entities.logged_model import LoggedModelParameter, LoggedModelTag
 from mlflow.environment_variables import (
+    MLFLOW_ALLOW_FILE_STORE,
+    MLFLOW_ARTIFACTS_PRESIGNED_ONLY,
     MLFLOW_ENABLE_WORKSPACES,
     MLFLOW_TRACE_ARCHIVAL_CONFIG,
     MLFLOW_WORKSPACE_STORE_URI,
@@ -30,6 +34,14 @@ from mlflow.exceptions import MlflowException
 from mlflow.server import handlers
 from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
 from mlflow.store.jobs.sqlalchemy_store import SqlAlchemyJobStore
+from mlflow.store.model_registry.file_store import FileStore as RegistryFileStore
+from mlflow.store.model_registry.sqlalchemy_store import (
+    SqlAlchemyStore as RegistrySqlAlchemyStore,
+)
+from mlflow.store.model_registry.sqlalchemy_workspace_store import (
+    WorkspaceAwareSqlAlchemyStore as WorkspaceAwareRegistrySqlAlchemyStore,
+)
+from mlflow.store.tracing.registry import TraceStoreRegistry
 from mlflow.store.tracking.dbmodels.models import (
     SqlLoggedModelMetric,
     SqlLoggedModelParam,
@@ -37,15 +49,20 @@ from mlflow.store.tracking.dbmodels.models import (
 )
 from mlflow.store.tracking.file_store import FileStore
 from mlflow.store.tracking.sqlalchemy_store import SqlAlchemyStore
+from mlflow.store.tracking.sqlalchemy_workspace_store import WorkspaceAwareSqlAlchemyStore
 from mlflow.store.workspace.sqlalchemy_store import SqlAlchemyStore as WorkspaceSqlAlchemyStore
+from mlflow.utils.file_utils import local_file_uri_to_path
 from mlflow.utils.os import is_windows
+from mlflow.utils.process import ShellCommandException
 from mlflow.utils.rest_utils import augmented_raise_for_status
 from mlflow.utils.time import get_current_time_millis
+from mlflow.utils.workspace_context import WorkspaceContext
 
 from tests.helper_functions import (
     get_safe_port,
     kill_process_tree,
 )
+from tests.store.tracking.sqlalchemy_store.test_trace_store_associations import MemoryTraceStore
 from tests.tracking.integration_test_utils import _await_server_up_or_die
 
 
@@ -67,6 +84,19 @@ def test_mlflow_server_command(command):
             assert resp.text == "OK"
         finally:
             kill_process_tree(process.pid)
+
+
+def test_server_reports_why_it_failed():
+    with mock.patch(
+        "mlflow.server._run_server",
+        side_effect=ShellCommandException("The server process exited with code 3."),
+    ):
+        result = CliRunner().invoke(server)
+
+    assert result.exit_code == 1
+    assert "Running the mlflow server failed: The server process exited with code 3." in (
+        result.output
+    )
 
 
 def test_server_static_prefix_validation():
@@ -117,6 +147,7 @@ def test_server_uvicorn_options():
             default_artifact_root=mock.ANY,
             serve_artifacts=mock.ANY,
             artifacts_only=mock.ANY,
+            artifacts_presigned_only=mock.ANY,
             artifacts_destination=mock.ANY,
             host="127.0.0.1",
             port=5000,
@@ -142,6 +173,7 @@ def test_server_uvicorn_options():
             default_artifact_root=mock.ANY,
             serve_artifacts=mock.ANY,
             artifacts_only=mock.ANY,
+            artifacts_presigned_only=mock.ANY,
             artifacts_destination=mock.ANY,
             host="127.0.0.1",
             port=5000,
@@ -170,6 +202,7 @@ def test_server_dev_mode():
             default_artifact_root=mock.ANY,
             serve_artifacts=mock.ANY,
             artifacts_only=mock.ANY,
+            artifacts_presigned_only=mock.ANY,
             artifacts_destination=mock.ANY,
             host="127.0.0.1",
             port=5000,
@@ -198,6 +231,7 @@ def test_server_gunicorn_options():
             default_artifact_root=mock.ANY,
             serve_artifacts=mock.ANY,
             artifacts_only=mock.ANY,
+            artifacts_presigned_only=mock.ANY,
             artifacts_destination=mock.ANY,
             host="127.0.0.1",
             port=5000,
@@ -238,6 +272,57 @@ def test_server_initializes_backend_store_when_tracking_enabled(monkeypatch, tmp
     run_server_mock.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    ("args", "environment", "expected"),
+    [
+        (["--trace-store-uri", "test://cli/traces"], None, "test://cli/traces"),
+        ([], "test://env/traces", "test://env/traces"),
+        (
+            ["--trace-store-uri", "test://cli/traces"],
+            "test://env/traces",
+            "test://cli/traces",
+        ),
+    ],
+)
+def test_server_trace_store_selection(monkeypatch, tmp_path, args, environment, expected):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MLFLOW_TRACE_STORE_URI", raising=False)
+    if environment:
+        monkeypatch.setenv("MLFLOW_TRACE_STORE_URI", environment)
+    with (
+        monkeypatch.context() as cli_env,
+        mock.patch("mlflow.server.handlers.initialize_backend_stores") as initialize,
+        mock.patch("mlflow.server._run_server") as run_server,
+    ):
+        cli_env.setenv("MLFLOW_TRACE_STORE_URI", environment or "")
+        result = CliRunner().invoke(server, args)
+        assert os.environ["MLFLOW_TRACE_STORE_URI"] == expected
+    assert result.exit_code == 0
+    assert os.environ.get("MLFLOW_TRACE_STORE_URI") == environment
+    initialize.assert_called_once()
+    run_server.assert_called_once()
+
+
+@pytest.mark.parametrize("command", [server, gc])
+@pytest.mark.parametrize("value", ["", "  "])
+@pytest.mark.parametrize("from_env", [False, True])
+def test_trace_store_option_rejects_blank_uri(command, value, from_env):
+    args = [] if from_env else ["--trace-store-uri", value]
+    env = {"MLFLOW_TRACE_STORE_URI": value} if from_env else {}
+    result = CliRunner().invoke(command, args, env=env)
+    assert result.exit_code == 2
+    assert "Trace store URI cannot be blank" in result.output
+
+
+def test_server_trace_store_rejects_artifacts_only(monkeypatch):
+    monkeypatch.delenv("MLFLOW_TRACE_STORE_URI", raising=False)
+    result = CliRunner().invoke(
+        server, ["--artifacts-only", "--trace-store-uri", "test://host/traces"]
+    )
+    assert result.exit_code != 0
+    assert "--trace-store-uri cannot be used with --artifacts-only" in result.output
+
+
 def test_server_skips_backend_store_init_in_artifacts_only_mode(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     handlers._tracking_store = None
@@ -273,6 +358,40 @@ def test_server_mlflow_artifacts_options(monkeypatch, tmp_path):
         with mock.patch("mlflow.server._run_server") as run_server_mock:
             runner.invoke(server, ["--artifacts-only"])
             run_server_mock.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("args", "env_value", "expected"),
+    [(["--artifacts-presigned-only"], None, True), ([], "false", False), ([], "true", True)],
+)
+def test_server_resolves_presigned_only_configuration(monkeypatch, args, env_value, expected):
+    if env_value is not None:
+        monkeypatch.setenv(MLFLOW_ARTIFACTS_PRESIGNED_ONLY.name, env_value)
+
+    with (
+        mock.patch("mlflow.cli.artifacts_presigned_config_validation") as mock_presigned_validation,
+        mock.patch(
+            "mlflow.server.handlers.initialize_backend_stores"
+        ) as mock_initialize_backend_stores,
+        mock.patch("mlflow.server._run_server") as run_server_mock,
+    ):
+        result = CliRunner().invoke(server, args)
+
+    assert result.exit_code == 0, result.output
+    mock_presigned_validation.assert_called_once()
+    assert mock_presigned_validation.call_args.args[0] is expected
+    mock_initialize_backend_stores.assert_called_once()
+    assert run_server_mock.call_args.kwargs["artifacts_presigned_only"] is expected
+
+
+def test_server_rejects_presigned_only_when_artifact_serving_is_disabled():
+    result = CliRunner().invoke(
+        server,
+        ["--artifacts-only", "--no-serve-artifacts", "--artifacts-presigned-only"],
+    )
+
+    assert result.exit_code == 2
+    assert "--no-serve-artifacts is not supported" in result.output
 
 
 def test_server_artifacts_only_with_workspaces_initializes_only_workspace_store(
@@ -694,13 +813,16 @@ def test_server_trace_archival_config_rejects_invalid_max_traces_per_pass(tmp_pa
     assert "'trace_archival.max_traces_per_pass' must be a positive integer" in result.output
 
 
-def test_server_trace_archival_config_requires_archival_capable_tracking_store(tmp_path):
+def test_server_trace_archival_config_requires_archival_capable_tracking_store(
+    tmp_path, monkeypatch
+):
     handlers._tracking_store = None
     handlers._model_registry_store = None
     backend_uri = f"sqlite:///{tmp_path / 'backend.db'}"
     artifact_root = (tmp_path / "artifacts").as_uri()
     config_path = _write_trace_archival_config(tmp_path)
     mock_tracking_store = mock.Mock(supports_trace_archival=False)
+    monkeypatch.setenv(MLFLOW_TRACE_ARCHIVAL_CONFIG.name, str(config_path))
 
     with (
         mock.patch("mlflow.server._run_server") as run_server_mock,
@@ -1119,6 +1241,53 @@ def test_mlflow_gc_experiments(get_store_details, request):
     ])
 
 
+@pytest.mark.parametrize("workspace_mode", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_gc_constructs_host_with_backend_without_server_markers(
+    monkeypatch, db_uri, tmp_path, workspace_mode, explicit
+):
+    monkeypatch.delenv("_MLFLOW_SERVER_BOOT_ID", raising=False)
+    monkeypatch.delenv("_MLFLOW_SERVER_JOB_ID", raising=False)
+    uri = "test://host/traces"
+    monkeypatch.setenv("MLFLOW_TRACE_STORE_URI", "unused://ignored" if explicit else uri)
+    monkeypatch.setenv(MLFLOW_ENABLE_WORKSPACES.name, str(workspace_mode).lower())
+    cls = WorkspaceAwareSqlAlchemyStore if workspace_mode else SqlAlchemyStore
+    store = cls(db_uri, tmp_path.as_uri())
+    backend = MemoryTraceStore()
+    registry = TraceStoreRegistry()
+    builder = mock.Mock(return_value=backend)
+    registry.register("test", builder)
+    monkeypatch.setattr("mlflow.store.tracing.registry._trace_store_registry", registry)
+    try:
+        with WorkspaceContext("default" if workspace_mode else None):
+            exp_id = store.create_experiment("gc-backend")
+            run = store.create_run(exp_id, "user", 1, [], "run")
+            backend.start_trace(
+                TraceInfo(
+                    trace_id="tr-gc",
+                    trace_location=TraceLocation.from_experiment_id(exp_id),
+                    request_time=1,
+                    state=TraceState.OK,
+                )
+            )
+            store.create_issue(exp_id, "Issue", "")
+            store.delete_experiment(exp_id)
+            result = CliRunner().invoke(
+                gc,
+                ["--backend-store-uri", db_uri, "--experiment-ids", exp_id]
+                + (["--trace-store-uri", uri] if explicit else []),
+                catch_exceptions=False,
+            )
+        assert result.exit_code == 0
+        builder.assert_called_once_with("test://host/traces")
+        assert backend.traces == {}
+        with WorkspaceContext("default" if workspace_mode else None):
+            with pytest.raises(MlflowException, match="not found"):
+                store.get_run(run.info.run_id)
+    finally:
+        store._dispose_engine()
+
+
 def test_mlflow_gc_experiment_with_logged_model_params_tags_and_metrics(sqlite_store):
     store, uri = sqlite_store
     exp_id = store.create_experiment("exp_with_logged_model")
@@ -1160,6 +1329,187 @@ def test_mlflow_gc_experiment_with_logged_model_params_tags_and_metrics(sqlite_s
     with store.ManagedSessionMaker() as session:
         for table in [SqlLoggedModelParam, SqlLoggedModelTag, SqlLoggedModelMetric]:
             assert session.query(table).count() == 0
+
+
+def _create_logged_model_artifact(logged_model) -> Path:
+    artifact_dir = Path(local_file_uri_to_path(logged_model.artifact_location))
+    artifact_dir.mkdir(parents=True)
+    artifact_file = artifact_dir / "model.pkl"
+    artifact_file.touch()
+    return artifact_file
+
+
+@pytest.mark.parametrize("workspace_mode", [False, True])
+def test_mlflow_gc_deleted_experiment_deletes_logged_model_artifacts(
+    monkeypatch, db_uri, tmp_path, workspace_mode
+):
+    monkeypatch.setenv(MLFLOW_ENABLE_WORKSPACES.name, str(workspace_mode).lower())
+    cls = WorkspaceAwareSqlAlchemyStore if workspace_mode else SqlAlchemyStore
+    store = cls(db_uri, tmp_path.as_uri())
+    try:
+        with WorkspaceContext("default" if workspace_mode else None):
+            exp_id = store.create_experiment("exp")
+            model = store.create_logged_model(experiment_id=exp_id)
+            artifact_file = _create_logged_model_artifact(model)
+            store.delete_experiment(exp_id)
+
+            result = CliRunner().invoke(gc, ["--backend-store-uri", db_uri], catch_exceptions=False)
+
+            assert result.exit_code == 0
+            assert not artifact_file.exists()
+            with pytest.raises(MlflowException, match="not found"):
+                store.get_logged_model(model.model_id, allow_deleted=True)
+            with pytest.raises(MlflowException, match="No Experiment with id"):
+                store.get_experiment(exp_id)
+    finally:
+        store._dispose_engine()
+
+
+@pytest.mark.parametrize("workspace_mode", [False, True])
+@pytest.mark.parametrize("copy_version", [False, True])
+@pytest.mark.parametrize(
+    "source_kind", ["models_uri", "artifact_location", "local_path", "file_uri", "runs_uri"]
+)
+def test_mlflow_gc_keeps_logged_model_used_by_model_version(
+    monkeypatch, db_uri, tmp_path, workspace_mode, copy_version, source_kind
+):
+    monkeypatch.setenv(MLFLOW_ENABLE_WORKSPACES.name, str(workspace_mode).lower())
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", db_uri)
+    cls = WorkspaceAwareSqlAlchemyStore if workspace_mode else SqlAlchemyStore
+    registry_cls = (
+        WorkspaceAwareRegistrySqlAlchemyStore if workspace_mode else RegistrySqlAlchemyStore
+    )
+    store = cls(db_uri, tmp_path.as_uri())
+    registry_store = registry_cls(db_uri)
+    try:
+        with WorkspaceContext("default" if workspace_mode else None):
+            exp_id = store.create_experiment("exp")
+            run = store.create_run(exp_id, user_id="user", start_time=0, tags=[], run_name="run")
+            run_id = run.info.run_id
+            model = store.create_logged_model(
+                experiment_id=exp_id, name="model", source_run_id=run_id
+            )
+            unused_model = store.create_logged_model(experiment_id=exp_id)
+            artifact_file = _create_logged_model_artifact(model)
+            unused_artifact_file = _create_logged_model_artifact(unused_model)
+            registry_store.create_registered_model("champion")
+            local_path = Path(local_file_uri_to_path(model.artifact_location))
+            source = {
+                "models_uri": f"models:/{model.model_id}",
+                "artifact_location": model.artifact_location,
+                "local_path": str(local_path),
+                "file_uri": f"file:{local_path.as_posix()}",
+                "runs_uri": f"runs:/{run_id}/model",
+            }[source_kind]
+            mv = registry_store.create_model_version("champion", source)
+            if copy_version:
+                mv = registry_store.copy_model_version(mv, "copied")
+                registry_store.delete_model_version("champion", "1")
+            store.delete_experiment(exp_id)
+
+            result = CliRunner().invoke(gc, ["--backend-store-uri", db_uri], catch_exceptions=False)
+
+            assert result.exit_code == 0
+            assert artifact_file.exists()
+            assert f"Logged model {model.model_id} was not deleted" in result.output
+            assert f"{mv.name}/{mv.version}" in result.output
+            assert not unused_artifact_file.exists()
+            assert store.get_experiment(exp_id).lifecycle_stage == LifecycleStage.DELETED
+            assert store.get_logged_model(model.model_id, allow_deleted=True)
+            if source_kind == "runs_uri":
+                assert f"Run {run_id} was not deleted" in result.output
+                assert store.get_run(run_id).info.lifecycle_stage == LifecycleStage.DELETED
+            else:
+                with pytest.raises(MlflowException, match="not found"):
+                    store.get_run(run_id)
+
+            registry_store.delete_model_version(mv.name, mv.version)
+            result = CliRunner().invoke(gc, ["--backend-store-uri", db_uri], catch_exceptions=False)
+
+            assert result.exit_code == 0
+            assert not artifact_file.exists()
+            with pytest.raises(MlflowException, match="No Experiment with id"):
+                store.get_experiment(exp_id)
+    finally:
+        store._dispose_engine()
+        registry_store._dispose_engine()
+
+
+@pytest.mark.parametrize("env_var", ["MLFLOW_REGISTRY_STORE_URI", "MLFLOW_REGISTRY_URI"])
+def test_mlflow_gc_uses_registry_store_uri_env_var(monkeypatch, db_uri, tmp_path, env_var):
+    registry_db_uri = f"sqlite:///{tmp_path / 'registry.db'}"
+    monkeypatch.setenv(env_var, registry_db_uri)
+    store = SqlAlchemyStore(db_uri, tmp_path.as_uri())
+    registry_store = RegistrySqlAlchemyStore(registry_db_uri)
+    try:
+        exp_id = store.create_experiment("exp")
+        model = store.create_logged_model(experiment_id=exp_id)
+        artifact_file = _create_logged_model_artifact(model)
+        registry_store.create_registered_model("champion")
+        registry_store.create_model_version("champion", f"models:/{model.model_id}")
+        store.delete_experiment(exp_id)
+
+        result = CliRunner().invoke(gc, ["--backend-store-uri", db_uri], catch_exceptions=False)
+
+        assert result.exit_code == 0
+        assert f"Logged model {model.model_id} was not deleted" in result.output
+        assert artifact_file.exists()
+    finally:
+        store._dispose_engine()
+        registry_store._dispose_engine()
+
+
+def test_find_model_versions_using_logged_models_with_registry_file_store(
+    monkeypatch, db_uri, tmp_path
+):
+    monkeypatch.setenv(MLFLOW_ALLOW_FILE_STORE.name, "true")
+    store = SqlAlchemyStore(db_uri, tmp_path.as_uri())
+    registry_store = RegistryFileStore(str(tmp_path / "registry"))
+    try:
+        exp_id = store.create_experiment("exp")
+        model = store.create_logged_model(experiment_id=exp_id)
+        unused_model = store.create_logged_model(experiment_id=exp_id)
+        registry_store.create_registered_model("champion")
+        registry_store.create_model_version(
+            "champion", f"models:/{model.model_id}", model_id=model.model_id
+        )
+
+        references, run_ids = _find_model_versions_using_logged_models(
+            registry_store, [model, unused_model]
+        )
+
+        assert references == {model.model_id: ["champion/1"]}
+        assert run_ids == set()
+    finally:
+        store._dispose_engine()
+
+
+def test_find_model_versions_using_logged_models_skips_lookup_for_versions_with_model_id(
+    db_uri, tmp_path
+):
+    store = SqlAlchemyStore(db_uri, tmp_path.as_uri())
+    registry_store = RegistrySqlAlchemyStore(db_uri)
+    try:
+        exp_id = store.create_experiment("exp")
+        model = store.create_logged_model(experiment_id=exp_id)
+        live_model = store.create_logged_model(experiment_id=exp_id)
+        registry_store.create_registered_model("champion")
+        registry_store.create_model_version("champion", f"models:/{live_model.model_id}")
+        registry_store.create_model_version("champion", f"models:/{live_model.model_id}")
+
+        with mock.patch.object(
+            registry_store,
+            "get_model_version_download_uri",
+            wraps=registry_store.get_model_version_download_uri,
+        ) as mock_download_uri:
+            references, run_ids = _find_model_versions_using_logged_models(registry_store, [model])
+
+        assert references == {}
+        assert run_ids == set()
+        mock_download_uri.assert_not_called()
+    finally:
+        store._dispose_engine()
+        registry_store._dispose_engine()
 
 
 @pytest.fixture
@@ -1744,6 +2094,176 @@ def test_mlflow_gc_all_jobs_deleted_with_jobs_flag(sqlite_store_with_jobs):
         job_store.get_job(job2.job_id)
     with pytest.raises(MlflowException, match=r"Job .+ not found"):
         job_store.get_job(job3.job_id)
+
+
+@pytest.mark.parametrize("use_job_ids", [False, True])
+def test_mlflow_gc_jobs_use_tracking_uri_without_backend_store_uri(
+    sqlite_store_with_jobs, monkeypatch, use_job_ids
+):
+    tracking_store, job_store, db_uri = sqlite_store_with_jobs
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", db_uri)
+    monkeypatch.delenv("MLFLOW_BACKEND_STORE_URI", raising=False)
+    run = _create_run_in_store(tracking_store, create_artifacts=False)
+    tracking_store.delete_run(run.info.run_id)
+    job = _create_test_job(job_store)
+
+    args = ["--job-ids", job.job_id] if use_job_ids else ["--jobs"]
+    result = CliRunner().invoke(gc, args, catch_exceptions=False)
+
+    assert result.exit_code == 0
+    if use_job_ids:
+        assert tracking_store.get_run(run.info.run_id).info.lifecycle_stage == (
+            LifecycleStage.DELETED
+        )
+    else:
+        with pytest.raises(MlflowException, match=r"Run .+ not found"):
+            tracking_store.get_run(run.info.run_id)
+    with pytest.raises(MlflowException, match=r"Job .+ not found"):
+        job_store.get_job(job.job_id)
+
+
+@dataclass
+class _GcResources:
+    run_id: str
+    model_id: str
+    experiment_id: str
+    job_ids: list[str]
+
+
+def _seed_deleted_resources_and_jobs(tracking_store, job_store) -> _GcResources:
+    # Backdate everything so that `--older-than 1d` matches it.
+    with mock.patch("time.time", return_value=time.time() - 2 * 24 * 60 * 60) as mock_time:
+        run_id = _create_run_in_store(tracking_store, create_artifacts=False).info.run_id
+        tracking_store.delete_run(run_id)
+        model_id = tracking_store.create_logged_model(experiment_id="0").model_id
+        tracking_store.delete_logged_model(model_id)
+        experiment_id = tracking_store.create_experiment("deleted")
+        tracking_store.delete_experiment(experiment_id)
+        job_ids = [_create_test_job(job_store, name).job_id for name in ("job1", "job2")]
+        mock_time.assert_called()
+    return _GcResources(run_id, model_id, experiment_id, job_ids)
+
+
+def _assert_tracking_resources_still_soft_deleted(tracking_store, resources: _GcResources):
+    run = tracking_store.get_run(resources.run_id)
+    assert run.info.lifecycle_stage == LifecycleStage.DELETED
+    assert resources.model_id in tracking_store._get_deleted_logged_models()
+    experiment = tracking_store.get_experiment(resources.experiment_id)
+    assert experiment.lifecycle_stage == LifecycleStage.DELETED
+
+
+@pytest.mark.parametrize("extra_args", [[], ["--older-than", "1d"], ["--jobs"]])
+def test_mlflow_gc_job_ids_only_deletes_named_jobs(sqlite_store_with_jobs, extra_args):
+    tracking_store, job_store, db_uri = sqlite_store_with_jobs
+    resources = _seed_deleted_resources_and_jobs(tracking_store, job_store)
+    job1_id, job2_id = resources.job_ids
+
+    CliRunner().invoke(
+        gc,
+        ["--backend-store-uri", db_uri, "--job-ids", job1_id, *extra_args],
+        catch_exceptions=False,
+    )
+
+    with pytest.raises(MlflowException, match=r"Job .+ not found"):
+        job_store.get_job(job1_id)
+    assert job_store.get_job(job2_id).job_id == job2_id
+    _assert_tracking_resources_still_soft_deleted(tracking_store, resources)
+
+
+def test_mlflow_gc_nonexistent_job_id_deletes_nothing(sqlite_store_with_jobs):
+    tracking_store, job_store, db_uri = sqlite_store_with_jobs
+    resources = _seed_deleted_resources_and_jobs(tracking_store, job_store)
+
+    result = CliRunner().invoke(
+        gc, ["--backend-store-uri", db_uri, "--job-ids", "no-such-job"], catch_exceptions=False
+    )
+
+    assert "permanently deleted" not in result.output
+    for job_id in resources.job_ids:
+        assert job_store.get_job(job_id).job_id == job_id
+    _assert_tracking_resources_still_soft_deleted(tracking_store, resources)
+
+
+def test_mlflow_gc_job_ids_with_run_ids_keeps_tracking_cleanup(sqlite_store_with_jobs):
+    tracking_store, job_store, db_uri = sqlite_store_with_jobs
+    resources = _seed_deleted_resources_and_jobs(tracking_store, job_store)
+    job1_id, job2_id = resources.job_ids
+
+    CliRunner().invoke(
+        gc,
+        ["--backend-store-uri", db_uri, "--job-ids", job1_id, "--run-ids", resources.run_id],
+        catch_exceptions=False,
+    )
+
+    with pytest.raises(MlflowException, match=r"Run .+ not found"):
+        tracking_store.get_run(resources.run_id)
+    with pytest.raises(MlflowException, match=r"Job .+ not found"):
+        job_store.get_job(job1_id)
+    assert job_store.get_job(job2_id).job_id == job2_id
+
+
+def test_mlflow_gc_job_ids_warns_when_backend_has_no_job_store(tmp_path, monkeypatch):
+    monkeypatch.setenv(MLFLOW_ALLOW_FILE_STORE.name, "true")
+    store = FileStore(str(tmp_path / "mlruns"))
+    run = _create_run_in_store(store, create_artifacts=False)
+    store.delete_run(run.info.run_id)
+
+    result = CliRunner().invoke(
+        gc,
+        ["--backend-store-uri", (tmp_path / "mlruns").as_uri(), "--job-ids", "job1"],
+        catch_exceptions=False,
+    )
+
+    assert result.exit_code == 0
+    assert "No jobs were deleted" in result.output
+    assert store.get_run(run.info.run_id).info.lifecycle_stage == LifecycleStage.DELETED
+
+
+def test_mlflow_gc_deletes_jobs_through_job_store_plugin(sqlite_store_with_jobs):
+    _, job_store, db_uri = sqlite_store_with_jobs
+    job = _create_test_job(job_store)
+    plugin_store_uris = []
+
+    class PluginJobStore(SqlAlchemyJobStore):
+        def __init__(self, store_uri):
+            plugin_store_uris.append(store_uri)
+            super().__init__(store_uri)
+
+    entrypoint = mock.Mock(load=mock.Mock(return_value=PluginJobStore))
+    entrypoint.name = "sqlite"
+    with mock.patch(
+        "mlflow.utils.plugins._get_entry_points",
+        side_effect=lambda group: [entrypoint] if group == "mlflow.job_store" else [],
+    ):
+        CliRunner().invoke(gc, ["--backend-store-uri", db_uri, "--jobs"], catch_exceptions=False)
+
+    assert plugin_store_uris == [db_uri]
+    with pytest.raises(MlflowException, match=r"Job .+ not found"):
+        job_store.get_job(job.job_id)
+
+
+def test_mlflow_gc_rejects_job_store_plugin_without_workspace_support(
+    sqlite_store_with_jobs, monkeypatch
+):
+    _, job_store, db_uri = sqlite_store_with_jobs
+    job = _create_test_job(job_store)
+    monkeypatch.setenv("MLFLOW_ENABLE_WORKSPACES", "true")
+
+    class PluginJobStore(SqlAlchemyJobStore):
+        pass
+
+    entrypoint = mock.Mock(load=mock.Mock(return_value=PluginJobStore))
+    entrypoint.name = "sqlite"
+    with (
+        mock.patch(
+            "mlflow.utils.plugins._get_entry_points",
+            side_effect=lambda group: [entrypoint] if group == "mlflow.job_store" else [],
+        ),
+        pytest.raises(MlflowException, match="does not support workspace-aware operations"),
+    ):
+        CliRunner().invoke(gc, ["--backend-store-uri", db_uri, "--jobs"], catch_exceptions=False)
+
+    assert job_store.get_job(job.job_id).job_id == job.job_id
 
 
 def test_mlflow_gc_specific_jobs_deleted_with_job_ids(sqlite_store_with_jobs):

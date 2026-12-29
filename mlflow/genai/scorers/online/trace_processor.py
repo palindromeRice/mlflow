@@ -3,7 +3,8 @@
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 from mlflow.entities import Trace
 from mlflow.environment_variables import (
@@ -11,16 +12,30 @@ from mlflow.environment_variables import (
     MLFLOW_GENAI_EVAL_PREDICT_RATE_LIMIT,
     MLFLOW_ONLINE_SCORING_MAX_WORKER_THREADS,
 )
-from mlflow.genai.scorers.base import Scorer
+from mlflow.exceptions import MlflowException
+from mlflow.genai.scorers.base import Scorer, _UnexecutedDecoratorScorer
 from mlflow.genai.scorers.online.constants import EXCLUDE_EVAL_RUN_TRACES_FILTER, MAX_TRACES_PER_JOB
 from mlflow.genai.scorers.online.entities import OnlineScorer
 from mlflow.genai.scorers.online.sampler import OnlineScorerSampler
+from mlflow.genai.scorers.online.scoring_batch import (
+    ScoringBatch,
+    merge_kept_scorers,
+    next_positions,
+    share_job_limit,
+    split_by_start,
+)
 from mlflow.genai.scorers.online.trace_checkpointer import (
     OnlineTraceCheckpointManager,
     OnlineTraceScoringCheckpoint,
+    OnlineTraceScoringTimeWindow,
 )
 from mlflow.genai.scorers.online.trace_loader import OnlineTraceLoader
 from mlflow.store.tracking.abstract_store import AbstractStore
+
+if TYPE_CHECKING:
+    # Type-only: importing the job container code here would import the server's job package,
+    # which imports this module back through the tracking store.
+    from mlflow.genai.scorers.online.container_scoring import OnlineContainerScorer
 
 _logger = logging.getLogger(__name__)
 
@@ -43,11 +58,13 @@ class OnlineTraceScoringProcessor:
         checkpoint_manager: OnlineTraceCheckpointManager,
         sampler: OnlineScorerSampler,
         experiment_id: str,
+        container_scorer: "OnlineContainerScorer | None" = None,
     ):
         self._trace_loader = trace_loader
         self._checkpoint_manager = checkpoint_manager
         self._sampler = sampler
         self._experiment_id = experiment_id
+        self._container_scorer = container_scorer
 
     @classmethod
     def create(
@@ -55,6 +72,7 @@ class OnlineTraceScoringProcessor:
         experiment_id: str,
         online_scorers: list[OnlineScorer],
         tracking_store: AbstractStore,
+        container_scorer: "OnlineContainerScorer | None" = None,
     ) -> "OnlineTraceScoringProcessor":
         """
         Factory method to create an OnlineTraceScoringProcessor with dependencies.
@@ -63,6 +81,8 @@ class OnlineTraceScoringProcessor:
             experiment_id: The experiment ID to process traces from.
             online_scorers: List of OnlineScorer instances.
             tracking_store: The tracking store instance.
+            container_scorer: If given, custom ``@scorer`` scorers run in job containers through
+                it, and their code never runs in this process.
 
         Returns:
             Configured OnlineTraceScoringProcessor instance.
@@ -70,8 +90,11 @@ class OnlineTraceScoringProcessor:
         return cls(
             trace_loader=OnlineTraceLoader(tracking_store),
             checkpoint_manager=OnlineTraceCheckpointManager(tracking_store, experiment_id),
-            sampler=OnlineScorerSampler(online_scorers),
+            sampler=OnlineScorerSampler(
+                online_scorers, run_custom_scorers_on_host=container_scorer is None
+            ),
             experiment_id=experiment_id,
+            container_scorer=container_scorer,
         )
 
     def process_traces(self) -> None:
@@ -97,7 +120,7 @@ class OnlineTraceScoringProcessor:
                 "future; resetting it to the current server time"
             )
             self._checkpoint_manager.persist_checkpoint(
-                OnlineTraceScoringCheckpoint(timestamp_ms=current_time_ms, trace_id=None)
+                replace(checkpoint, timestamp_ms=current_time_ms, trace_id=None)
             )
             return
 
@@ -108,16 +131,12 @@ class OnlineTraceScoringProcessor:
             _logger.debug("Buffered trace scoring window has not advanced, skipping")
             return
 
-        tasks = self._build_scoring_tasks(time_window, checkpoint)
+        tasks, batches = self._build_scoring_tasks(time_window, checkpoint)
 
         if not tasks:
             _logger.debug("No traces selected after sampling, skipping")
-            # Still need to advance checkpoint to avoid reprocessing the same time window
-            checkpoint = OnlineTraceScoringCheckpoint(
-                timestamp_ms=time_window.max_trace_timestamp_ms,
-                trace_id=None,
-            )
-            self._checkpoint_manager.persist_checkpoint(checkpoint)
+            # Still need to advance checkpoint to avoid reprocessing the same traces
+            self._persist_next_checkpoint(batches, checkpoint, time_window, scored_ids=set())
             return
 
         _logger.debug(f"Running scoring: {len(tasks)} trace tasks")
@@ -131,31 +150,36 @@ class OnlineTraceScoringProcessor:
 
         self._execute_scoring(tasks)
 
-        # Find the trace with the latest timestamp to use for checkpoint
-        if full_traces:
-            latest_trace = max(
-                full_traces,
-                key=lambda t: (tasks[t.info.trace_id].timestamp_ms, t.info.trace_id),
-            )
-            checkpoint = OnlineTraceScoringCheckpoint(
-                timestamp_ms=tasks[latest_trace.info.trace_id].timestamp_ms,
-                trace_id=latest_trace.info.trace_id,
-            )
-        else:
-            # If no traces were fetched, use the end of the time window as checkpoint
-            checkpoint = OnlineTraceScoringCheckpoint(
-                timestamp_ms=time_window.max_trace_timestamp_ms,
-                trace_id=None,
-            )
-        self._checkpoint_manager.persist_checkpoint(checkpoint)
+        self._persist_next_checkpoint(batches, checkpoint, time_window, scored_ids=set(trace_map))
 
         _logger.debug(f"Online trace scoring completed for experiment {self._experiment_id}")
 
+    def _persist_next_checkpoint(
+        self,
+        batches: list[ScoringBatch],
+        checkpoint: OnlineTraceScoringCheckpoint | None,
+        time_window: OnlineTraceScoringTimeWindow,
+        scored_ids: set[str],
+    ) -> None:
+        (timestamp_ms, trace_id), scorer_positions = next_positions(
+            batches,
+            checkpoint.position if checkpoint else None,
+            time_window.max_trace_timestamp_ms,
+            scored_ids,
+        )
+        self._checkpoint_manager.persist_checkpoint(
+            OnlineTraceScoringCheckpoint(
+                timestamp_ms=timestamp_ms,
+                trace_id=trace_id or None,
+                scorer_positions=scorer_positions,
+            )
+        )
+
     def _build_scoring_tasks(
         self,
-        time_window,
-        checkpoint,
-    ) -> dict[str, TraceScoringTask]:
+        time_window: OnlineTraceScoringTimeWindow,
+        checkpoint: OnlineTraceScoringCheckpoint | None,
+    ) -> tuple[dict[str, TraceScoringTask], list[ScoringBatch]]:
         """
         Build scoring tasks by fetching trace infos and applying sampling.
 
@@ -164,11 +188,17 @@ class OnlineTraceScoringProcessor:
             checkpoint: OnlineTraceScoringCheckpoint with last processed trace info.
 
         Returns:
-            Dictionary mapping trace_id to TraceScoringTask.
+            Dictionary mapping trace_id to TraceScoringTask in chronological order, and the
+            batches the tasks come from, which determine the next checkpoint.
         """
-        tasks: dict[str, TraceScoringTask] = {}
+        batches: list[ScoringBatch] = []
+        scorer_positions = checkpoint.scorer_positions if checkpoint else {}
+        default_start = (
+            checkpoint.position if checkpoint else (time_window.min_trace_timestamp_ms, "")
+        )
 
-        # Group scorers by filter string to fetch matching traces in a single query per filter
+        # Group scorers by filter string to fetch matching traces in a single query per filter,
+        # plus one for each different position that scorers with that filter resume from
         for filter_string, scorers in self._sampler.group_scorers_by_filter(
             session_level=False
         ).items():
@@ -177,51 +207,49 @@ class OnlineTraceScoringProcessor:
                 if filter_string
                 else EXCLUDE_EVAL_RUN_TRACES_FILTER
             )
-            trace_infos = self._trace_loader.fetch_trace_infos_in_range(
-                self._experiment_id,
-                time_window.min_trace_timestamp_ms,
-                time_window.max_trace_timestamp_ms,
-                combined_filter,
-                MAX_TRACES_PER_JOB,
-            )
-
-            if not trace_infos:
-                _logger.debug(f"No trace infos found for filter: {filter_string}")
-                continue
-
-            # Filter out traces at checkpoint boundary that have already been processed.
-            # Traces are ordered by (timestamp_ms ASC, trace_id ASC), so we filter out
-            # any traces with the checkpoint timestamp and trace_id <= checkpoint.trace_id.
-            if checkpoint is not None and checkpoint.trace_id is not None:
-                trace_infos = [
-                    t
-                    for t in trace_infos
-                    if not (
-                        t.timestamp_ms == checkpoint.timestamp_ms
-                        and t.trace_id <= checkpoint.trace_id
+            for batch in split_by_start(scorers, scorer_positions, default_start):
+                batches.append(batch)
+                max_traces = MAX_TRACES_PER_JOB
+                while True:
+                    fetched = self._trace_loader.fetch_trace_infos_in_range(
+                        self._experiment_id,
+                        max(batch.start[0], time_window.min_lookback_timestamp_ms),
+                        time_window.max_trace_timestamp_ms,
+                        combined_filter,
+                        max_traces,
                     )
-                ]
+                    # Traces are ordered by (timestamp_ms ASC, trace_id ASC). Filter out those at
+                    # the start position's timestamp that have already been processed.
+                    positions = [
+                        position
+                        for t in fetched
+                        if (position := (t.timestamp_ms, t.trace_id)) > batch.start
+                    ]
+                    capped = len(fetched) >= max_traces
+                    if positions or not capped:
+                        break
+                    # Processed traces that share the start position's timestamp filled the page.
+                    # Fetch further, or the next job would start from the same position and stall.
+                    # Each fetch starts over, so double the limit to keep the total reads linear.
+                    max_traces *= 2
 
-            _logger.debug(f"Found {len(trace_infos)} trace infos for filter: {filter_string}")
+                _logger.debug(f"Found {len(positions)} trace infos for filter: {filter_string}")
 
-            for trace_info in trace_infos:
-                trace_id = trace_info.trace_id
-                if selected := self._sampler.sample(trace_id, scorers):
-                    # Store just the trace_id and scorers - we'll fetch full traces later
-                    if trace_id not in tasks:
-                        tasks[trace_id] = TraceScoringTask(
-                            trace=None, scorers=[], timestamp_ms=trace_info.timestamp_ms
-                        )
-                    # Add scorers, avoiding duplicates (same scorer from different filters)
-                    existing_scorer_names = {s.name for s in tasks[trace_id].scorers}
-                    tasks[trace_id].scorers.extend(
-                        s for s in selected if s.name not in existing_scorer_names
-                    )
+                if capped:
+                    batch.capped_at = positions[-1]
 
-        # Sort tasks by timestamp (ascending) to ensure chronological processing
-        # and truncate to MAX_TRACES_PER_JOB (list slicing handles len < MAX).
-        sorted_trace_ids = sorted(tasks.keys(), key=lambda tid: (tasks[tid].timestamp_ms, tid))
-        return {tid: tasks[tid] for tid in sorted_trace_ids[:MAX_TRACES_PER_JOB]}
+                for position in positions:
+                    # Sample from all scorers with this filter, so that a scorer's selection does
+                    # not depend on which of them are behind
+                    batch.add_sampled(position, self._sampler.sample(position[1], scorers))
+
+        share_job_limit(batches, MAX_TRACES_PER_JOB)
+        # Store just the trace_id and scorers - we'll fetch full traces later
+        tasks = {
+            trace_id: TraceScoringTask(trace=None, scorers=scorers, timestamp_ms=timestamp_ms)
+            for (timestamp_ms, trace_id), scorers in merge_kept_scorers(batches).items()
+        }
+        return tasks, batches
 
     def _log_error_assessments(
         self,
@@ -248,7 +276,12 @@ class OnlineTraceScoringProcessor:
             Feedback(
                 name=scorer.name,
                 error=error,
-                source=AssessmentSource(source_type=AssessmentSourceType.LLM_JUDGE),
+                # Custom scorers' errors have the same source as their results.
+                source=AssessmentSource(
+                    source_type=AssessmentSourceType.CODE, source_id=scorer.name
+                )
+                if isinstance(scorer, _UnexecutedDecoratorScorer)
+                else AssessmentSource(source_type=AssessmentSourceType.LLM_JUDGE),
                 trace_id=trace.info.trace_id,
             )
             for scorer in scorers
@@ -263,12 +296,51 @@ class OnlineTraceScoringProcessor:
                 exc_info=_logger.isEnabledFor(logging.DEBUG),
             )
 
-    def _execute_scoring(
-        self,
-        tasks: dict[str, TraceScoringTask],
-    ) -> None:
+    def _execute_scoring(self, tasks: dict[str, TraceScoringTask]) -> None:
         """
-        Execute trace scoring tasks in parallel.
+        Execute trace scoring tasks: custom scorers in job containers when a container scorer is
+        set, and all other scorers in parallel in this process.
+
+        Args:
+            tasks: Trace-level scoring tasks.
+        """
+        if self._container_scorer is None:
+            self._execute_scoring_on_host(tasks)
+            return
+
+        host_tasks: dict[str, TraceScoringTask] = {}
+        container_work: dict[str, tuple[OnlineScorer, list[Trace]]] = {}
+        for trace_id, task in tasks.items():
+            if task.trace is None:
+                _logger.warning(f"Skipping task with no trace for trace_id: {trace_id}")
+                continue
+            host_scorers = []
+            for scorer in task.scorers:
+                # The sampler loads custom scorers without their code in this mode.
+                if isinstance(scorer, _UnexecutedDecoratorScorer):
+                    online_scorer = self._sampler.online_scorer(scorer.name)
+                    container_work.setdefault(scorer.name, (online_scorer, []))[1].append(
+                        task.trace
+                    )
+                else:
+                    host_scorers.append(scorer)
+            if host_scorers:
+                host_tasks[trace_id] = TraceScoringTask(
+                    trace=task.trace, scorers=host_scorers, timestamp_ms=task.timestamp_ms
+                )
+
+        self._execute_scoring_on_host(host_tasks)
+
+        def on_failure(online_scorer: OnlineScorer, traces: list[Trace], error: str) -> None:
+            scorer = self._sampler.scorer(online_scorer.name)
+            for trace in traces:
+                self._log_error_assessments(MlflowException(error), [scorer], trace)
+
+        self._container_scorer.score(list(container_work.values()), on_failure)
+
+    def _execute_scoring_on_host(self, tasks: dict[str, TraceScoringTask]) -> None:
+        """
+        Execute trace scoring tasks in parallel in this process.
 
         Args:
             tasks: Trace-level scoring tasks.

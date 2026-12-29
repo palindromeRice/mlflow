@@ -4,20 +4,29 @@ import inspect
 import json
 import logging
 import math
+import os
+import sys
 import threading
+import tokenize
+from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, fields
 from enum import Enum
 from typing import Any, Callable, ClassVar, Literal, TypeAlias, TypeVar, overload
 
-from pydantic import BaseModel, PrivateAttr
+from pydantic import BaseModel, PrivateAttr, field_validator
 
 import mlflow
 from mlflow.entities import Assessment, Feedback
 from mlflow.entities.assessment import DEFAULT_FEEDBACK_NAME
 from mlflow.entities.trace import Trace
-from mlflow.environment_variables import MLFLOW_SERVER_ENABLE_CUSTOM_SCORERS
+from mlflow.environment_variables import (
+    _MLFLOW_IN_JOB_EXECUTOR,
+    _MLFLOW_SERVER_BOOT_ID,
+    MLFLOW_SERVER_ENABLE_CUSTOM_SCORERS,
+)
 from mlflow.exceptions import MlflowException
+from mlflow.genai.scorers._scorer_execution import get_scorer_execution
 from mlflow.genai.scorers.ensemble import (
     BOOL_ENSEMBLES,
     BUILTIN_ENSEMBLES,
@@ -29,6 +38,11 @@ from mlflow.genai.scorers.scorer_utils import (
     DECORATOR_SCORER_REGISTRATION_NOT_SUPPORTED_ERROR,
     THIRD_PARTY_SCORER_ALLOWED_MODULES,
     THIRD_PARTY_SCORER_REGISTRATION_NOT_SUPPORTED_ON_DATABRICKS_ERROR,
+    _obj_has_call_source,
+    _parse_serialized_scorer,
+    custom_scorer_without_source_error_message,
+    extract_function_body,
+    find_undefined_names,
 )
 from mlflow.telemetry.events import ScorerCallEvent
 from mlflow.telemetry.track import record_usage_event
@@ -44,6 +58,8 @@ _logger = logging.getLogger(__name__)
 # Backend identifiers for registered scorers
 SCORER_BACKEND_TRACKING = "tracking"
 SCORER_BACKEND_DATABRICKS = "databricks"
+SCORER_CANONICAL_RESOURCE_TYPE_DATABRICKS = "databricks_scorer_version"
+ScorerCanonicalResourceType: TypeAlias = Literal["databricks_scorer_version"]
 
 # Context variable to track if we're in a scorer call (prevents nested telemetry)
 _in_scorer_call: ContextVar[bool] = ContextVar("mlflow_scorer_call_context", default=False)
@@ -52,8 +68,30 @@ _in_scorer_call: ContextVar[bool] = ContextVar("mlflow_scorer_call_context", def
 # doesn't spawn another timeout thread.
 _in_scorer_timeout: ContextVar[bool] = ContextVar("mlflow_scorer_timeout", default=False)
 
+# Default for `Scorer.run` arguments, so an omitted value can be told apart from an explicit None.
+_UNSET = object()
+
 # Serialization version for tracking changes to the serialization format
 _SERIALIZATION_VERSION = 1
+
+# Scorer names already warned that session_level is unsupported online; online scoring
+# runs repeatedly (every job tick), so the warning fires once per name per process.
+_SESSION_LEVEL_ONLINE_WARNED: set[str] = set()
+_SESSION_LEVEL_ONLINE_WARNED_LOCK = threading.Lock()
+
+
+def warn_session_level_unsupported_online(scorer_name: str) -> None:
+    """Warn once per scorer name that `session_level` is not supported by online scoring."""
+    with _SESSION_LEVEL_ONLINE_WARNED_LOCK:
+        if scorer_name in _SESSION_LEVEL_ONLINE_WARNED:
+            return
+        _SESSION_LEVEL_ONLINE_WARNED.add(scorer_name)
+    _logger.warning(
+        "session_level is not yet supported for online scoring; scorer '%s' will score "
+        "full sessions grouped by the complete 'mlflow.trace.session' value.",
+        scorer_name,
+    )
+
 
 # Default per-invocation timeout (seconds) for @scorer scorers that don't set an explicit timeout.
 DEFAULT_SCORER_TIMEOUT = 300
@@ -99,13 +137,38 @@ class ScorerStatus(Enum):
 
 @dataclass
 class ScorerSamplingConfig:
-    """Configuration for registered scorer sampling."""
+    """Configuration for registered scorer sampling.
+
+    Args:
+        sample_rate: Fraction of traces to evaluate, from 0.0 to 1.0.
+        filter_string: Optional filter that selects which traces the scorer evaluates. It uses
+            the same syntax as :py:func:`mlflow.search_traces`, for example:
+
+            - ``"trace.name = 'chat_agent'"``
+            - ``"tags.environment = 'production'"``
+            - ``"trace.status = 'ERROR'"``
+            - ``"trace.name = 'chat_agent' AND tags.environment = 'production'"``
+
+            See https://mlflow.org/docs/latest/genai/tracing/search-traces/ for the full syntax.
+    """
 
     sample_rate: float | None = None
     filter_string: str | None = None
 
 
 AggregationFunc = Callable[[list[float]], float]  # List of per-row value -> aggregated value
+
+
+def _to_python_scalar(value: Any) -> Any:
+    """
+    Convert a NumPy scalar (e.g. ``np.bool_``, ``np.int64``), which is not a subclass of the
+    matching Python primitive, to that primitive. NumPy is looked up lazily so this module
+    stays importable without it.
+    """
+    np = sys.modules.get("numpy")
+    if np is not None and isinstance(value, np.generic):
+        return value.item()
+    return value
 
 
 def _extract_scorer_value(result: Any) -> Any:
@@ -178,6 +241,10 @@ class SerializedScorer:
     # Per-invocation timeout (seconds). Defaults to `0` (no timeout) so scorers serialized before
     # this field existed (legacy scorers) stay unbounded; a fresh scorer serializes `None`.
     timeout: int | float | None = 0
+    # Session-hierarchy level name the scorer groups traces by. `None` (also the legacy
+    # default for scorers serialized before this field existed) groups by the full
+    # `mlflow.trace.session` value.
+    session_level: str | None = None
 
     # Version metadata
     mlflow_version: str = mlflow.__version__
@@ -302,6 +369,104 @@ def _record_scorer_call_with_context(func):
     return wrapper
 
 
+def _hint_databricks_monitoring_started() -> None:
+    """Tell a coding agent how long Databricks monitoring takes once a scorer starts."""
+    from mlflow.agent.hint import maybe_warn_agent
+
+    maybe_warn_agent(
+        "databricks-monitoring-started",
+        "Databricks monitoring scores new traces asynchronously, so STARTED doesn't mean "
+        "anything has been scored yet; first scores take about 15-20 minutes. If none appear "
+        "after about 30 minutes, consider pausing polling and tell the user the current status.",
+    )
+
+
+def _in_job_executor() -> bool:
+    """True while running inside a job-executor subprocess permitted to reconstruct scorer code."""
+    return _MLFLOW_IN_JOB_EXECUTOR.get()
+
+
+def _is_tracking_server_process() -> bool:
+    """True in the tracking server, a subprocess it spawned, or an ``mlflow.server.app`` request.
+
+    ``mlflow server`` sets ``_MLFLOW_SERVER_BOOT_ID`` at startup, and worker and job subprocesses
+    inherit it. A server started by importing the app directly (for example
+    ``gunicorn mlflow.server:app`` or ``uvicorn mlflow.server.fastapi_app:app``) has no boot id,
+    so also honor ``mlflow.server``'s own detection when that module is already loaded:
+    ``is_running_as_server``, which recognizes some WSGI/ASGI servers, and
+    ``_is_serving_request()``, which is true in the app's request context under any of them.
+    Otherwise such a server would be misclassified as a client and reconstruct custom scorer code
+    in the server process, defeating the confinement.
+    """
+    if _MLFLOW_SERVER_BOOT_ID.get() is not None:
+        return True
+    server_module = sys.modules.get("mlflow.server")
+    if server_module is None:
+        return False
+    # `mlflow.server` may still be initializing, so its attributes might not exist yet.
+    if getattr(server_module, "is_running_as_server", False):
+        return True
+    is_serving_request = getattr(server_module, "_is_serving_request", None)
+    return is_serving_request is not None and is_serving_request()
+
+
+def _should_reconstruct_scorer_code() -> bool:
+    """Whether this process may reconstruct (execute the stored source of) a custom ``@scorer``.
+
+    Reconstruction runs the scorer's source via ``exec()``. It is allowed everywhere except the
+    tracking server process itself: a client reconstructs a scorer locally to run it, and a
+    job-executor subprocess reconstructs it to run the job, but the server must never execute
+    untrusted scorer code. In the server a custom scorer is kept as non-executing metadata and
+    forwarded to the executor instead.
+    """
+    return _in_job_executor() or not _is_tracking_server_process()
+
+
+@contextmanager
+def _job_executor_scorer_context():
+    """Mark the current region as a job executor permitted to reconstruct custom scorer code.
+
+    Only job-executor entrypoints enter this; the tracking server process never does.
+    """
+    previous = os.environ.get(_MLFLOW_IN_JOB_EXECUTOR.name)
+    os.environ[_MLFLOW_IN_JOB_EXECUTOR.name] = "true"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(_MLFLOW_IN_JOB_EXECUTOR.name, None)
+        else:
+            os.environ[_MLFLOW_IN_JOB_EXECUTOR.name] = previous
+
+
+def _is_decorator_scorer(serialized: SerializedScorer) -> bool:
+    """Whether a serialized scorer is a single custom ``@scorer``, not, for example, an ensemble
+    that includes one.
+    """
+    return bool(
+        serialized.call_source and serialized.call_signature and serialized.original_func_name
+    )
+
+
+def _serialized_scorer_is_custom_code(
+    serialized_scorer: "str | dict[str, Any] | SerializedScorer",
+) -> bool:
+    """Whether a serialized scorer is a custom ``@scorer`` whose stored source runs via ``exec()``.
+
+    Used to keep such scorers off paths that would execute them in the tracking server process
+    (for example, gateway guardrails). Accepts a ``SerializedScorer``, a JSON string, or a dict
+    (callers pass different forms), and never executes the scorer. Raises on a malformed JSON
+    string. Detection recurses, so a custom sub-scorer nested in an ensemble is caught too.
+    """
+    if isinstance(serialized_scorer, SerializedScorer):
+        data = asdict(serialized_scorer)
+    elif isinstance(serialized_scorer, str):
+        data = _parse_serialized_scorer(serialized_scorer)
+    else:
+        data = serialized_scorer
+    return _obj_has_call_source(data)
+
+
 class Scorer(BaseModel):
     name: str
     aggregations: list[_AggregationType] | None = None
@@ -309,12 +474,19 @@ class Scorer(BaseModel):
     # Per-invocation timeout (seconds) enforced by `run()`. `None` (default) uses
     # DEFAULT_SCORER_TIMEOUT; `0` disables the timeout.
     timeout: int | float | None = None
+    # Name of a session-hierarchy level (e.g. "episode") to group traces by when
+    # evaluating, instead of the full `mlflow.trace.session` value. Only meaningful
+    # for session-level scorers.
+    session_level: str | None = None
 
     _cached_dump: dict[str, Any] | None = PrivateAttr(default=None)
     _sampling_config: ScorerSamplingConfig | None = PrivateAttr(default=None)
     _registered_backend: str | None = PrivateAttr(default=None)
     _experiment_id: str | None = PrivateAttr(default=None)
     _scorer_version: int | None = PrivateAttr(default=None)
+    _scorer_id: str | None = PrivateAttr(default=None)
+    _canonical_resource_name: str | None = PrivateAttr(default=None)
+    _canonical_resource_name_type: ScorerCanonicalResourceType | None = PrivateAttr(default=None)
     # Predicate deciding whether this scorer's value counts as passing in an
     # assertion (``EvaluationResult.passed``). In-process only: it is a local
     # testing concern and is intentionally not serialized. ``None`` falls back to
@@ -347,6 +519,30 @@ class Scorer(BaseModel):
         """
         return False
 
+    @field_validator("session_level")
+    @classmethod
+    def _session_level_must_be_named(cls, value: str | None) -> str | None:
+        if value is not None and not value:
+            raise MlflowException.invalid_parameter_value(
+                f"`session_level` must be a non-empty level name or None, got {value!r}."
+            )
+        return value
+
+    def _validate_session_level(self) -> None:
+        """Enforce that `session_level` is only set on session-level scorers.
+
+        Checked lazily (at registration and evaluation time) rather than at
+        construction, because subclasses like InstructionsJudge only compute
+        `is_session_level_scorer` after the base class has been initialized.
+        """
+        if self.session_level is not None and not self.is_session_level_scorer:
+            raise MlflowException.invalid_parameter_value(
+                f"Scorer '{self.name}' sets session_level={self.session_level!r} but is not a "
+                "session-level scorer. `session_level` is only supported for session-level "
+                "scorers, e.g. a @scorer function with a `session` parameter or a judge with a "
+                "{{ conversation }} template variable."
+            )
+
     @property
     def pass_if(self) -> Callable[[Any], bool] | None:
         """Predicate deciding whether this scorer's value counts as passing.
@@ -373,6 +569,27 @@ class Scorer(BaseModel):
         return self._scorer_version
 
     @property
+    def source(self) -> str | None:
+        """Get the stored source code of a registered custom (``@scorer``) scorer.
+
+        Returns the function body that was registered, as shown in the Databricks UI. Returns
+        ``None`` for scorers that are not registered and for non-code scorers such as LLM judges.
+        """
+        if self._registered_backend is None or self._cached_dump is None:
+            return None
+        return self._cached_dump.get("call_source")
+
+    @property
+    def canonical_resource_name(self) -> str | None:
+        """Get the canonical backend resource name for this scorer version, if available."""
+        return self._canonical_resource_name
+
+    @property
+    def canonical_resource_name_type(self) -> ScorerCanonicalResourceType | None:
+        """Get the backend-specific canonical resource name type, if available."""
+        return self._canonical_resource_name_type
+
+    @property
     def status(self) -> ScorerStatus:
         """Get the status of this scorer, using only the local state."""
 
@@ -388,22 +605,31 @@ class Scorer(BaseModel):
         experiment_id: str | None,
         sampling_config: ScorerSamplingConfig | None,
         scorer_version: int | None = None,
+        scorer_id: str | None = None,
+        canonical_resource_name: str | None = None,
+        canonical_resource_name_type: ScorerCanonicalResourceType | None = None,
     ) -> "Scorer":
         self._registered_backend = backend
         self._experiment_id = experiment_id
         self._sampling_config = sampling_config
         self._scorer_version = scorer_version
+        self._scorer_id = scorer_id
+        self._canonical_resource_name = canonical_resource_name
+        self._canonical_resource_name_type = canonical_resource_name_type
         return self
 
     def __repr__(self) -> str:
         # Get the standard representation from the parent class
         base_repr = super().__repr__()
-        filter_string = self.filter_string
-        if filter_string is not None:
-            filter_string = f"'{filter_string}'"
-
         # Inject the property's value into the repr string
-        return f"{base_repr[:-1]}, sample_rate={self.sample_rate}, filter_string={filter_string})"
+        return (
+            f"{base_repr[:-1]}, sample_rate={self.sample_rate}, "
+            f"filter_string={self.filter_string!r})"
+        )
+
+    def __str__(self) -> str:
+        # pydantic's default __str__ omits sample_rate and filter_string, which live outside fields.
+        return self.__repr__()
 
     def model_dump(self, **kwargs) -> dict[str, Any]:
         """Override model_dump to include source code."""
@@ -418,6 +644,7 @@ class Scorer(BaseModel):
                 description=self.description,
                 aggregations=self.aggregations,
                 is_session_level_scorer=self.is_session_level_scorer,
+                session_level=self.session_level,
                 mlflow_version=mlflow.__version__,
                 serialization_version=_SERIALIZATION_VERSION,
                 third_party_scorer_data={
@@ -454,6 +681,7 @@ class Scorer(BaseModel):
             aggregations=self.aggregations,
             is_session_level_scorer=self.is_session_level_scorer,
             timeout=self.timeout,
+            session_level=self.session_level,
             mlflow_version=mlflow.__version__,
             serialization_version=_SERIALIZATION_VERSION,
             call_source=source_info.get("call_source"),
@@ -465,7 +693,6 @@ class Scorer(BaseModel):
 
     def _extract_source_code_info(self) -> dict[str, str | None]:
         """Extract source code information for the original decorated function."""
-        from mlflow.genai.scorers.scorer_utils import extract_function_body
 
         result = {"call_source": None, "call_signature": None, "original_func_name": None}
 
@@ -515,7 +742,13 @@ class Scorer(BaseModel):
             return BuiltInScorer.model_validate(obj)
 
         # Handle decorator scorers
-        elif serialized.call_source and serialized.call_signature and serialized.original_func_name:
+        elif _is_decorator_scorer(serialized):
+            # Reconstructing a custom scorer executes its stored source via exec(). The tracking
+            # server must never do that: it returns a non-executing handle that carries the
+            # scorer's metadata and serialized form and forwards it to the job executor, which
+            # reconstructs and runs it. Clients still reconstruct locally to run scorers directly.
+            if not _should_reconstruct_scorer_code():
+                return cls._deserialize_decorator_scorer_metadata(serialized)
             return cls._reconstruct_decorator_scorer(serialized)
 
         # Handle InstructionsJudge scorers
@@ -559,8 +792,13 @@ class Scorer(BaseModel):
                     model=data["model"],
                     feedback_value_type=feedback_value_type,
                     generate_rationale_first=data.get("generate_rationale_first", False),
+                    include_timing_in_conversation=data.get(
+                        "include_timing_in_conversation", False
+                    ),
                     inference_params=data.get("inference_params"),
+                    model_api=data.get("model_api"),
                     aggregations=serialized.aggregations,
+                    session_level=serialized.session_level,
                 )
             except Exception as e:
                 raise MlflowException.invalid_parameter_value(
@@ -654,6 +892,8 @@ class Scorer(BaseModel):
                 scorer_instance.description = serialized.description
             if serialized.aggregations is not None:
                 scorer_instance.aggregations = serialized.aggregations
+            if serialized.session_level is not None:
+                scorer_instance.session_level = serialized.session_level
             object.__setattr__(scorer_instance, "_cached_dump", asdict(serialized))
             return scorer_instance
 
@@ -715,6 +955,17 @@ class Scorer(BaseModel):
     def _reconstruct_decorator_scorer(cls, serialized: SerializedScorer) -> "Scorer":
         from mlflow.genai.scorers.scorer_utils import recreate_function
 
+        # Defense in depth: reconstruction executes the scorer's stored source via exec(). It must
+        # never run in the tracking server process, even if a caller reaches this method directly.
+        # Only a job-executor subprocess or a client may reconstruct; the server keeps custom
+        # scorers as non-executing metadata (see model_validate) and forwards them to the executor.
+        if not _should_reconstruct_scorer_code():
+            raise MlflowException(
+                f"Custom scorer '{serialized.name}' cannot be reconstructed in the MLflow "
+                "tracking server process because doing so would execute its code. Custom scorer "
+                "code runs only inside the job executor."
+            )
+
         # NB: Custom (@scorer) scorers use exec() during deserialization, which poses a code
         # execution risk. Only allow loading when connected to a Databricks workspace (where
         # registration is gated behind authentication) or when the operator has explicitly opted
@@ -761,13 +1012,78 @@ class Scorer(BaseModel):
             description=serialized.description,
             aggregations=serialized.aggregations,
             timeout=serialized.timeout,
+            session_level=serialized.session_level,
         )
         # Cache the serialized data to prevent re-serialization issues with dynamic functions
         original_serialized_data = asdict(serialized)
         object.__setattr__(scorer_instance, "_cached_dump", original_serialized_data)
         return scorer_instance
 
-    def run(self, *, inputs=None, outputs=None, expectations=None, trace=None, session=None):
+    @classmethod
+    def _deserialize_decorator_scorer_metadata(cls, serialized: SerializedScorer) -> "Scorer":
+        """Deserialize a custom ``@scorer`` without executing its stored source.
+
+        Returns a handle carrying the scorer's metadata and serialized form so callers can inspect
+        it (for example, read ``is_session_level_scorer``) and forward it to the job executor, but
+        whose invocation raises. Used in the tracking server process, which must never run custom
+        scorer code.
+        """
+        handle = _UnexecutedDecoratorScorer(
+            name=serialized.name,
+            aggregations=serialized.aggregations,
+            description=serialized.description,
+            timeout=serialized.timeout,
+            session_level=serialized.session_level,
+        )
+        object.__setattr__(handle, "_is_session_level", serialized.is_session_level_scorer)
+        object.__setattr__(handle, "_cached_dump", asdict(serialized))
+        return handle
+
+    def run(self, *, inputs=_UNSET, outputs=_UNSET, expectations=None, trace=None, session=None):
+        """
+        Run the scorer on the given data and return its result.
+
+        Only the arguments the scorer's ``__call__`` accepts are passed to it. When ``trace`` is
+        given and ``inputs`` or ``outputs`` is omitted, it is taken from the trace's root span,
+        the same way :py:func:`mlflow.genai.evaluate` and production monitoring do. Values you
+        pass explicitly, including ``None``, take priority.
+
+        Args:
+            inputs: The inputs to score.
+            outputs: The outputs to score.
+            expectations: The expected values, such as ground truth.
+            trace: The trace to score.
+            session: A list of traces for session-level scorers.
+
+        Returns:
+            The scorer's result: an int, float, bool, str, Feedback or list of Feedback.
+
+        Example:
+            .. code-block:: python
+
+                import mlflow
+                from mlflow.genai.scorers import scorer
+
+
+                @scorer
+                def not_empty(outputs) -> bool:
+                    return bool(outputs)
+
+
+                trace = mlflow.get_trace("<trace_id>")
+                not_empty.run(trace=trace)  # Scores the root span's outputs
+        """
+        from mlflow.genai.utils.trace_utils import (
+            resolve_inputs_from_trace,
+            resolve_outputs_from_trace,
+        )
+
+        # Fill only omitted arguments: an explicit None (e.g. an app that returned nothing) stays.
+        if inputs is _UNSET:
+            inputs = resolve_inputs_from_trace(None, trace)
+        if outputs is _UNSET:
+            outputs = resolve_outputs_from_trace(None, trace)
+
         if not _in_scorer_timeout.get():
             if timeout := (DEFAULT_SCORER_TIMEOUT if self.timeout is None else self.timeout):
                 return self._run_with_timeout(
@@ -791,7 +1107,11 @@ class Scorer(BaseModel):
         # Filter to only the parameters the function actually expects
         sig = inspect.signature(self.__call__)
         filtered = {k: v for k, v in merged.items() if k in sig.parameters}
-        result = self(**filtered)
+        result = _to_python_scalar(self(**filtered))
+        # Feedback values are JSON-serialized when logged, which fails for NumPy scalars
+        for feedback in result if isinstance(result, list) else [result]:
+            if isinstance(feedback, Feedback):
+                feedback.value = _to_python_scalar(feedback.value)
         if not (
             # TODO: Replace 'Assessment' with 'Feedback' once we migrate from the agent eval harness
             isinstance(result, (int, float, bool, str, Assessment, LegacyAssessment))
@@ -837,6 +1157,10 @@ class Scorer(BaseModel):
         # scorer directly, so a Scorer.run frame stays on its stack for telemetry callsite lookup.
         ctx = copy_context()
         outcome: dict[str, Any] = {}
+        execution = get_scorer_execution()
+        done = threading.Event() if execution is not None else None
+        if execution is not None:
+            execution.start()
 
         def _target() -> None:
             _in_scorer_timeout.set(True)
@@ -844,14 +1168,22 @@ class Scorer(BaseModel):
                 outcome["value"] = self.run(**kwargs)
             except BaseException as e:  # re-surface whatever the scorer raised on the caller
                 outcome["error"] = e
+            finally:
+                if execution is not None:
+                    done.set()
+                    execution.notify_completion()
 
         thread = threading.Thread(
             target=lambda: ctx.run(_target), name=f"MlflowScorer-{self.name}", daemon=True
         )
         thread.start()
         # Thread.join rejects values above TIMEOUT_MAX; clamp so a huge timeout just means "wait".
-        thread.join(min(timeout, threading.TIMEOUT_MAX))
-        if thread.is_alive():
+        if execution is None:
+            thread.join(min(timeout, threading.TIMEOUT_MAX))
+            completed = not thread.is_alive()
+        else:
+            completed = execution.wait(done, timeout)
+        if not completed:
             # Warn so a climbing thread count from timed-out scorers is diagnosable.
             _logger.warning("Scorer '%s' timed out after %s seconds.", self.name, timeout)
             raise MlflowTimeoutError(
@@ -1016,6 +1348,8 @@ class Scorer(BaseModel):
         from mlflow.genai.scorers.registry import DatabricksStore, _get_scorer_store
 
         self._check_can_be_registered()
+        self._check_has_source_code()
+        self._warn_about_undefined_names()
         store = _get_scorer_store()
         # Create a new scorer instance
         new_scorer = self._create_copy()
@@ -1055,8 +1389,11 @@ class Scorer(BaseModel):
             experiment_id: The ID of the MLflow experiment containing the scorer.
                 If None, uses the currently active experiment.
             sampling_config: Configuration object containing:
+
                 - sample_rate: Fraction of traces to evaluate (0.0 to 1.0). Required.
-                - filter_string: Optional MLflow search_traces compatible filter string.
+                - filter_string: Optional MLflow search_traces compatible filter string,
+                  such as ``"tags.environment = 'production'"``. See
+                  :py:class:`~mlflow.genai.scorers.ScorerSamplingConfig` for more examples.
 
         Returns:
             A new Scorer instance with updated sampling configuration.
@@ -1076,7 +1413,7 @@ class Scorer(BaseModel):
                 # Start scorer with filter to only evaluate specific traces
                 filtered_scorer = scorer.start(
                     sampling_config=ScorerSamplingConfig(
-                        sample_rate=1.0, filter_string="YOUR_FILTER_STRING"
+                        sample_rate=1.0, filter_string="tags.environment = 'production'"
                     )
                 )
         """
@@ -1086,6 +1423,7 @@ class Scorer(BaseModel):
         )
 
         self._check_can_be_registered()
+        self._check_has_source_code()
 
         sample_rate = sampling_config.sample_rate
         if not isinstance(sample_rate, (int, float)):
@@ -1101,13 +1439,15 @@ class Scorer(BaseModel):
         store = _get_scorer_store()
 
         if isinstance(store, DatabricksStore):
-            return store.update_registered_scorer(
+            started = store.update_registered_scorer(
                 name=scorer_name,
                 scorer=self,
                 sample_rate=sample_rate,
                 filter_string=sampling_config.filter_string,
                 experiment_id=experiment_id,
             )
+            _hint_databricks_monitoring_started()
+            return started
 
         # For MLflow backend, use provided experiment_id or fall back to scorer's experiment_id
         exp_id = experiment_id or self._experiment_id
@@ -1142,8 +1482,13 @@ class Scorer(BaseModel):
             experiment_id: The ID of the MLflow experiment containing the scorer.
                 If None, uses the currently active experiment.
             sampling_config: Configuration object containing:
-                - sample_rate: New fraction of traces to evaluate (0.0 to 1.0). Optional.
-                - filter_string: New MLflow search_traces compatible filter string. Optional.
+
+                - sample_rate: New fraction of traces to evaluate (0.0 to 1.0). Optional. If
+                  omitted, the current sample rate is kept.
+                - filter_string: New MLflow search_traces compatible filter string, such as
+                  ``"trace.status = 'ERROR'"``. Optional. If omitted, the current filter is kept.
+                  On an MLflow tracking server, pass an empty string to remove the filter. See
+                  :py:class:`~mlflow.genai.scorers.ScorerSamplingConfig` for more examples.
 
         Returns:
             A new Scorer instance with updated configuration.
@@ -1168,7 +1513,9 @@ class Scorer(BaseModel):
 
                 # Update to add filtering criteria
                 filtered_scorer = updated_scorer.update(
-                    sampling_config=ScorerSamplingConfig(filter_string="YOUR_FILTER_STRING")
+                    sampling_config=ScorerSamplingConfig(
+                        sample_rate=0.5, filter_string="trace.name = 'chat_agent'"
+                    )
                 )
                 print(f"Added filter: {filtered_scorer.filter_string}")
         """
@@ -1207,6 +1554,7 @@ class Scorer(BaseModel):
             experiment_id=exp_id,
             sample_rate=sample_rate,
             filter_string=sampling_config.filter_string,
+            keep_unset=True,
         )
 
     def stop(self, *, name: str | None = None, experiment_id: str | None = None) -> "Scorer":
@@ -1214,7 +1562,9 @@ class Scorer(BaseModel):
         Stop registered scoring by setting sample rate to 0.
 
         This method deactivates automatic trace evaluation for the scorer while keeping
-        the scorer registered. The scorer can be restarted later using the start() method.
+        the scorer registered. The current filter is kept, so calling update() with a new sample
+        rate resumes evaluation with the same filter. The scorer can also be restarted later using
+        the start() method.
 
         Args:
             name: Optional scorer name. If not provided, uses the scorer's registered name
@@ -1292,6 +1642,8 @@ class Scorer(BaseModel):
                 copy.description = self.description
             if self.aggregations is not None:
                 copy.aggregations = self.aggregations
+            if self.session_level is not None:
+                copy.session_level = self.session_level
         elif self.kind == ScorerKind.ENSEMBLE:
             # Copy each sub-scorer through its own _create_copy so kind-specific handling
             # still applies; a deepcopy of `_scorers` would recurse infinitely on a
@@ -1310,8 +1662,71 @@ class Scorer(BaseModel):
             object.__setattr__(copy, "_cached_dump", dict(self._cached_dump))
         return copy
 
+    def _check_has_source_code(self) -> None:
+        """Reject a custom scorer whose function body is empty or cannot be read.
+
+        Such a scorer would be saved without source code, and could never run. This reads the
+        body without caching a serialized form on the scorer, so later changes to it still apply.
+        """
+        if self.kind == ScorerKind.ENSEMBLE:
+            for sub_scorer in self._scorers:
+                sub_scorer._check_has_source_code()
+            return
+        if self.kind != ScorerKind.DECORATOR:
+            return
+        if self._cached_dump is not None:
+            call_source = self._cached_dump.get("call_source")
+        else:
+            try:
+                call_source, _ = extract_function_body(self._original_func)
+            except (OSError, TypeError, SyntaxError, tokenize.TokenError):
+                # For example, a function defined with `exec` or in a REPL, or one whose file was
+                # changed after it was imported and no longer parses.
+                call_source = None
+        if not (call_source or "").strip():
+            raise MlflowException.invalid_parameter_value(
+                custom_scorer_without_source_error_message(self.name)
+            )
+
+    def _warn_about_undefined_names(self) -> None:
+        """Warn when a custom scorer's body reads names that only exist outside the function.
+
+        A registered scorer stores only its function body, so such names raise ``NameError`` when
+        it runs. Registration still goes ahead.
+        """
+        if self.kind == ScorerKind.ENSEMBLE:
+            for sub_scorer in self._scorers:
+                sub_scorer._warn_about_undefined_names()
+            return
+        if self.kind != ScorerKind.DECORATOR:
+            return
+        info = self._cached_dump or self._extract_source_code_info()
+        try:
+            names = find_undefined_names(
+                info["call_source"], info["call_signature"], info["original_func_name"]
+            )
+        except Exception:
+            # The check is advisory, so a body that can't be rebuilt doesn't block registration.
+            _logger.debug(
+                "Could not check scorer '%s' for undefined names", self.name, exc_info=True
+            )
+            return
+        if names:
+            _logger.warning(
+                "Scorer '%s' uses names defined outside its function: %s. A registered scorer "
+                "stores only its function body, so these names will not be defined when it runs "
+                "and scoring will fail with NameError. Define or import them inside the function, "
+                "then register the scorer again.",
+                self.name,
+                ", ".join(names),
+            )
+
     def _check_can_be_registered(self, error_message: str | None = None) -> None:
         from mlflow.genai.scorers.registry import DatabricksStore, _get_scorer_store
+
+        # register/start/update/stop all funnel through here, so this is the earliest
+        # point where the lazily-validated session_level combination is rejected.
+        self._validate_session_level()
 
         if self.kind not in _ALLOWED_SCORERS_FOR_REGISTRATION:
             if error_message is None:
@@ -1365,6 +1780,28 @@ class Scorer(BaseModel):
             )
 
 
+class _UnexecutedDecoratorScorer(Scorer):
+    """A custom ``@scorer`` deserialized without executing its stored source.
+
+    Produced in the tracking server process, which must not run custom scorer code. It preserves
+    the scorer's metadata and serialized form (via ``_cached_dump``, so it re-serializes and can be
+    forwarded to the job executor) but invoking it raises: the code runs only in the executor.
+    """
+
+    _is_session_level: bool = PrivateAttr(default=False)
+
+    @property
+    def is_session_level_scorer(self) -> bool:
+        return self._is_session_level
+
+    def __call__(self, *args, **kwargs):
+        raise MlflowException(
+            f"Custom scorer '{self.name}' was loaded without its code in the MLflow tracking "
+            "server process and cannot be run here. Custom scorer code runs only inside the job "
+            "executor."
+        )
+
+
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 
@@ -1377,6 +1814,7 @@ def scorer(
     aggregations: list[_AggregationType] | None = None,
     pass_if: Callable[[Any], bool] | None = None,
     timeout: int | float | None = None,
+    session_level: str | None = None,
 ) -> Scorer: ...
 
 
@@ -1389,6 +1827,7 @@ def scorer(
     aggregations: list[_AggregationType] | None = None,
     pass_if: Callable[[Any], bool] | None = None,
     timeout: int | float | None = None,
+    session_level: str | None = None,
 ) -> Callable[[_F], Scorer]: ...
 
 
@@ -1400,6 +1839,7 @@ def scorer(
     aggregations: list[_AggregationType] | None = None,
     pass_if: Callable[[Any], bool] | None = None,
     timeout: int | float | None = None,
+    session_level: str | None = None,
 ) -> Scorer | Callable[[_F], Scorer]:
     """
     A decorator to define a custom scorer that can be used in ``mlflow.genai.evaluate()``.
@@ -1489,6 +1929,11 @@ def scorer(
         timeout: Maximum seconds a single scorer invocation may run during
             ``mlflow.genai.evaluate`` and monitoring before it is recorded as a
             ``SCORER_ERROR`` failure. Defaults to ``None`` (300 seconds); ``0`` disables it.
+        session_level: Name of a session-hierarchy level (e.g. ``"episode"``) to group
+            traces by during ``mlflow.genai.evaluate``, instead of the full
+            ``mlflow.trace.session`` value. Only valid for session-level scorers; the
+            experiment must declare the level in its ``mlflow.experiment.sessionHierarchy``
+            tag (see ``mlflow.genai.set_session_hierarchy``).
 
     Example:
 
@@ -1581,6 +2026,11 @@ def scorer(
             f"(use 0 to disable the timeout), got {timeout!r}."
         )
 
+    if session_level is not None and not session_level:
+        raise MlflowException.invalid_parameter_value(
+            f"`session_level` must be a non-empty level name or None, got {session_level!r}."
+        )
+
     if func is None:
         return functools.partial(
             scorer,
@@ -1589,6 +2039,7 @@ def scorer(
             aggregations=aggregations,
             pass_if=pass_if,
             timeout=timeout,
+            session_level=session_level,
         )
 
     func_params = set(inspect.signature(func).parameters.keys())
@@ -1603,6 +2054,11 @@ def scorer(
                 f"of traces, so single-turn parameters are not available. "
                 f"Use only `session` and optionally `expectations`."
             )
+    elif session_level is not None:
+        raise MlflowException.invalid_parameter_value(
+            f"`session_level` is only supported for session-level scorers (functions with "
+            f"a `session` parameter), but `{name or func.__name__}` is a single-turn scorer."
+        )
 
     class CustomScorer(Scorer):
         # Store reference to the original function
@@ -1643,6 +2099,7 @@ def scorer(
         description=description,
         aggregations=aggregations,
         timeout=timeout,
+        session_level=session_level,
     )
 
 
@@ -1666,6 +2123,7 @@ class EnsembleScorer(Scorer):
             description=self.description,
             aggregations=self.aggregations,
             is_session_level_scorer=self.is_session_level_scorer,
+            session_level=self.session_level,
             mlflow_version=mlflow.__version__,
             serialization_version=_SERIALIZATION_VERSION,
             ensemble_scorer_data={
@@ -1795,7 +2253,8 @@ def make_scorer_ensemble(
     Args:
         name: Name of the ensemble scorer (and of the emitted Feedback).
         scorers: Sub-scorers to run. Must be homogeneous in level — all session-level
-            or all single-turn. Each must return a bool, numeric, or categorical
+            or all single-turn, and all declaring the same ``session_level`` (which the
+            ensemble inherits). Each must return a bool, numeric, or categorical
             (str) value.
         ensemble_fn: A callable ``(values) -> value|Feedback``, or a callable
             ``(feedbacks) -> value|Feedback`` to receive full Feedback objects, or the
@@ -1821,6 +2280,17 @@ def make_scorer_ensemble(
             "either all session-level or all single-turn."
         )
     is_session_level = levels.pop()
+
+    # All members must group by the same session-hierarchy level, so the ensemble
+    # scores one coherent grouping; the common value is carried by the ensemble itself.
+    for s in scorers:
+        s._validate_session_level()
+    session_levels = {s.session_level for s in scorers}
+    if len(session_levels) > 1:
+        raise MlflowException.invalid_parameter_value(
+            "All sub-scorers passed to make_scorer_ensemble must set the same "
+            f"session_level, got {sorted(map(repr, session_levels))}."
+        )
 
     if isinstance(ensemble_fn, str):
         if ensemble_fn not in BUILTIN_ENSEMBLES:
@@ -1860,7 +2330,12 @@ def make_scorer_ensemble(
                     f"categorical scorers."
                 )
 
-    agg = EnsembleScorer(name=name, description=description, aggregations=aggregations)
+    agg = EnsembleScorer(
+        name=name,
+        description=description,
+        aggregations=aggregations,
+        session_level=session_levels.pop(),
+    )
     object.__setattr__(agg, "_scorers", list(scorers))
     object.__setattr__(agg, "_ensemble_fn", fn)
     object.__setattr__(agg, "_ensemble_fn_name", fn_name)
