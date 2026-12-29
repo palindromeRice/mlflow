@@ -15,8 +15,6 @@ def register_artifact_dataset_sources():
 
     registered_source_schemes = set()
     artifact_schemes_to_exclude = [
-        # The file scheme source also resolves local paths without a URI scheme.
-        "",
         "http",
         "https",
         "runs",
@@ -33,6 +31,10 @@ def register_artifact_dataset_sources():
     schemes_to_artifact_repos = get_registered_artifact_repositories()
     for scheme, artifact_repo in schemes_to_artifact_repos.items():
         if scheme in artifact_schemes_to_exclude or scheme in registered_source_schemes:
+            continue
+        # The "file" source also resolves local paths without a scheme. Registering a second
+        # source for the same repository would make every local path ambiguous.
+        if scheme == "" and artifact_repo is schemes_to_artifact_repos.get("file"):
             continue
 
         if "ArtifactRepository" in artifact_repo.__name__:

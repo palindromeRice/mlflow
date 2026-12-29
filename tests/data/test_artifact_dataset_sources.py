@@ -5,8 +5,10 @@ from unittest import mock
 
 import pytest
 
+from mlflow.data.artifact_dataset_sources import register_artifact_dataset_sources
 from mlflow.data.dataset_source_registry import get_dataset_source_from_json, resolve_dataset_source
 from mlflow.data.filesystem_dataset_source import FileSystemDatasetSource
+from mlflow.store.artifact.local_artifact_repo import LocalArtifactRepository
 from mlflow.store.artifact.s3_artifact_repo import S3ArtifactRepository
 
 
@@ -25,6 +27,25 @@ def test_local_dataset_source_resolves_without_ambiguity(tmp_path, uri_format):
     assert source._get_source_type() == "local"
     assert source.uri == str(source_uri)
     assert get_dataset_source_from_json(source.to_json(), "local").uri == str(source_uri)
+
+
+def test_local_dataset_source_is_kept_when_plugin_overrides_file_scheme():
+    class PluginArtifactRepository(LocalArtifactRepository):
+        pass
+
+    with (
+        mock.patch(
+            "mlflow.data.artifact_dataset_sources.get_registered_artifact_repositories",
+            return_value={"": LocalArtifactRepository, "file": PluginArtifactRepository},
+        ),
+        mock.patch("mlflow.data.dataset_source_registry.register_dataset_source") as mock_register,
+    ):
+        register_artifact_dataset_sources()
+
+    assert [call.args[0].__name__ for call in mock_register.call_args_list] == [
+        "LocalArtifactDatasetSource",
+        "PluginArtifactDatasetSource",
+    ]
 
 
 @pytest.mark.parametrize(
