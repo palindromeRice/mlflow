@@ -209,6 +209,7 @@ def test_predict_tensor_input(tmp_path, payload, expected, use_endpoint, legacy_
         expected = {"tensor": expected}
     for key, value in expected.items():
         assert isinstance(inputs[key], np.ndarray)
+        assert inputs[key].dtype == np.array(value).dtype
         np.testing.assert_array_equal(inputs[key], value)
 
 
