@@ -4,14 +4,17 @@ import {
   CheckIcon,
   ChevronDownIcon,
   DropdownMenu,
+  FilterIcon,
   SortAscendingIcon,
   SortDescendingIcon,
+  Tooltip,
   Typography,
   UserIcon,
   useDesignSystemTheme,
   VisibleOffIcon,
 } from '@databricks/design-system';
 import { FormattedMessage, useIntl } from '@databricks/i18n';
+import { useRef } from 'react';
 import type { SortDirection, TraceColumnHeaderAction } from './types';
 
 // Static componentId prefix — the `@databricks/no-dynamic-property-value` rule needs static literals.
@@ -27,7 +30,10 @@ interface TraceColumnHeaderMenuProps {
   onSortDescending: () => void;
   /** Omit → no Hide item (and, on a non-sortable column, no menu at all). */
   onHide?: () => void;
+  onFilter?: () => void;
   action?: TraceColumnHeaderAction;
+  /** Product options rendered above Hide column. */
+  menuContent?: React.ReactNode;
   triggerLabel: string;
 }
 
@@ -38,11 +44,14 @@ export const TraceColumnHeaderMenu = ({
   onSortAscending,
   onSortDescending,
   onHide,
+  onFilter,
   action,
+  menuContent,
   triggerLabel,
 }: TraceColumnHeaderMenuProps): JSX.Element => {
   const { theme } = useDesignSystemTheme();
   const iconCss = { marginRight: theme.spacing.sm };
+  const pendingFilterRef = useRef<() => void>();
 
   return (
     <DropdownMenu.Root modal={false}>
@@ -54,9 +63,21 @@ export const TraceColumnHeaderMenu = ({
           icon={<ChevronDownIcon css={{ color: theme.colors.textSecondary }} />}
           aria-label={triggerLabel}
           onClick={stopPropagation}
+          data-trace-column-filter-menu={onFilter ? '' : undefined}
         />
       </DropdownMenu.Trigger>
-      <DropdownMenu.Content align="start">
+      <DropdownMenu.Content
+        align="start"
+        data-trace-column-filter-menu={onFilter ? '' : undefined}
+        onCloseAutoFocus={(event) => {
+          const filter = pendingFilterRef.current;
+          pendingFilterRef.current = undefined;
+          if (filter) {
+            event.preventDefault();
+            filter();
+          }
+        }}
+      >
         {sortable && (
           <>
             <DropdownMenu.Item componentId={`${COMPONENT_ID}.sort-ascending`} onClick={onSortAscending}>
@@ -85,14 +106,29 @@ export const TraceColumnHeaderMenu = ({
             </DropdownMenu.Item>
           </>
         )}
-        {sortable && action && <DropdownMenu.Separator />}
+        {sortable && (action || onFilter) && <DropdownMenu.Separator />}
         {action && (
           <DropdownMenu.Item componentId={`${COMPONENT_ID}.action`} onClick={action.onClick}>
             <DropdownMenu.IconWrapper>{action.icon}</DropdownMenu.IconWrapper>
             {action.label}
           </DropdownMenu.Item>
         )}
-        {onHide && (sortable || action) && <DropdownMenu.Separator />}
+        {onFilter && (
+          <DropdownMenu.Item
+            componentId="web-shared.traces-table.header-menu.filter-by-column"
+            onSelect={() => {
+              pendingFilterRef.current = onFilter;
+            }}
+          >
+            <FilterIcon css={iconCss} />
+            <FormattedMessage
+              defaultMessage="Filter by this column"
+              description="Menu option to open the trace filters for the selected column"
+            />
+          </DropdownMenu.Item>
+        )}
+        {menuContent}
+        {onHide && (sortable || action || onFilter || menuContent) && <DropdownMenu.Separator />}
         {onHide && (
           <DropdownMenu.Item componentId={`${COMPONENT_ID}.hide-column`} onClick={onHide}>
             <VisibleOffIcon css={iconCss} />
@@ -117,7 +153,17 @@ export interface TraceColumnHeaderProps {
   onSortAscending: () => void;
   onSortDescending: () => void;
   onHide?: () => void;
+  onFilter?: () => void;
   action?: TraceColumnHeaderAction;
+  /** Product options rendered in the column menu, above Hide column. */
+  menuContent?: React.ReactNode;
+  /** Consumer-owned explanation shown on the active sort toggle. */
+  sortTooltip?: string;
+  /** `'rich'` renders the label as a block that fills the header and overlays the menu trigger. */
+  headerVariant?: 'standard' | 'rich';
+  /** Consumer-computed summary rendered beneath the column title. */
+  summary?: React.ReactNode;
+  titleMinHeight?: number;
 }
 
 /**
@@ -133,7 +179,13 @@ export const TraceColumnHeader = ({
   onSortAscending,
   onSortDescending,
   onHide,
+  onFilter,
   action,
+  menuContent,
+  sortTooltip,
+  headerVariant = 'standard',
+  summary,
+  titleMinHeight,
 }: TraceColumnHeaderProps): JSX.Element => {
   const { theme } = useDesignSystemTheme();
   const intl = useIntl();
@@ -151,7 +203,10 @@ export const TraceColumnHeader = ({
         description: 'Accessible label for the per-column options menu button in the traces table header',
       });
 
-  const showMenu = sortable || Boolean(onHide) || Boolean(action);
+  const showMenu = sortable || Boolean(onHide) || Boolean(action) || Boolean(onFilter) || Boolean(menuContent);
+  const hasSummary = summary !== undefined && summary !== null;
+  // A summary stacks under the title, so the menu trigger pins to the title's top like a rich header.
+  const isBlockHeader = headerVariant === 'rich' || hasSummary;
 
   const columnIcon =
     columnId === 'input' ? (
@@ -173,7 +228,24 @@ export const TraceColumnHeader = ({
         description: 'Accessible label for the clickable sort-direction toggle in a traces table column header',
       });
 
-  return (
+  const sortToggle = (
+    <Button
+      componentId={`${COMPONENT_ID}.sort-toggle`}
+      size="small"
+      icon={sortDirection === 'asc' ? <SortAscendingIcon /> : <SortDescendingIcon />}
+      aria-label={sortToggleLabel}
+      onClick={(event) => {
+        stopPropagation(event);
+        if (sortDirection === 'asc') {
+          onSortDescending();
+        } else {
+          onSortAscending();
+        }
+      }}
+    />
+  );
+
+  const title = (
     <div
       css={{
         display: 'flex',
@@ -181,6 +253,8 @@ export const TraceColumnHeader = ({
         gap: theme.spacing.xs,
         width: '100%',
         minWidth: 0,
+        position: isBlockHeader ? 'relative' : undefined,
+        ...(titleMinHeight !== undefined ? { minHeight: titleMinHeight } : {}),
       }}
     >
       {columnIcon && (
@@ -196,32 +270,37 @@ export const TraceColumnHeader = ({
           {columnIcon}
         </span>
       )}
-      <Typography.Text bold size="sm" color="secondary" ellipsis css={{ minWidth: 0, flex: '0 1 auto' }}>
-        {label}
-      </Typography.Text>
+      {headerVariant === 'rich' ? (
+        <div css={{ minWidth: 0, flex: '1 1 auto' }}>{label}</div>
+      ) : (
+        <Typography.Text bold size="sm" color="secondary" ellipsis css={{ minWidth: 0, flex: '0 1 auto' }}>
+          {label}
+        </Typography.Text>
+      )}
       {sortable && sortDirection !== 'none' && (
         // Clicking the active-sort icon flips direction, so reversing sort doesn't need the menu.
         <span css={{ flexShrink: 0 }}>
-          <Button
-            componentId={`${COMPONENT_ID}.sort-toggle`}
-            size="small"
-            icon={sortDirection === 'asc' ? <SortAscendingIcon /> : <SortDescendingIcon />}
-            aria-label={sortToggleLabel}
-            onClick={(event) => {
-              stopPropagation(event);
-              if (sortDirection === 'asc') {
-                onSortDescending();
-              } else {
-                onSortAscending();
-              }
-            }}
-          />
+          {sortTooltip ? (
+            <Tooltip componentId={`${COMPONENT_ID}.sort-tooltip`} content={sortTooltip}>
+              {sortToggle}
+            </Tooltip>
+          ) : (
+            sortToggle
+          )}
         </span>
       )}
       {showMenu && (
         <span
           className="traces-table-header-menu-trigger"
-          css={{ display: 'inline-flex', flexShrink: 0, opacity: 0, transition: 'opacity 0.1s ease' }}
+          css={{
+            display: 'inline-flex',
+            flexShrink: 0,
+            opacity: 0,
+            transition: 'opacity 0.1s ease',
+            ...(isBlockHeader
+              ? { position: 'absolute', top: 0, right: 0, backgroundColor: theme.colors.backgroundPrimary }
+              : {}),
+          }}
         >
           <TraceColumnHeaderMenu
             sortable={sortable}
@@ -229,11 +308,22 @@ export const TraceColumnHeader = ({
             onSortAscending={onSortAscending}
             onSortDescending={onSortDescending}
             onHide={onHide}
+            onFilter={onFilter}
             action={action}
+            menuContent={menuContent}
             triggerLabel={triggerLabel}
           />
         </span>
       )}
     </div>
+  );
+
+  return hasSummary ? (
+    <div css={{ width: '100%', minWidth: 0, display: 'flex', flexDirection: 'column', gap: theme.spacing.xs }}>
+      {title}
+      {summary}
+    </div>
+  ) : (
+    title
   );
 };

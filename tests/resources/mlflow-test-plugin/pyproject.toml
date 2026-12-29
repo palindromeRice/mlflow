@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "mlflow-test-plugin"
 version = "0.0.1"
 description = "Test plugin for MLflow"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 # `dependencies` is commented out to avoid overriding editable installs during development.
 # Uncomment it if you need MLflow to be automatically installed with this plugin.
 # dependencies = ["mlflow"]
@@ -46,6 +46,10 @@ unused = "mlflow_test_plugin.request_auth_provider:PluginRequestAuthProvider"
 # Define a Model Registry Store plugin for tracking URIs with scheme 'file-plugin'
 [project.entry-points."mlflow.model_registry_store"]
 file-plugin = "mlflow_test_plugin.sqlalchemy_store:PluginRegistrySqlAlchemyStore"
+
+# Define a Job Store plugin for backend store URIs with scheme 'file-plugin'
+[project.entry-points."mlflow.job_store"]
+file-plugin = "mlflow_test_plugin.job_store:PluginJobStore"
 
 # Define a MLflow Project Backend plugin called 'dummy-backend'
 [project.entry-points."mlflow.project_backend"]

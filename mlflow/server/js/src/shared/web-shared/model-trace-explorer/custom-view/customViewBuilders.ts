@@ -1,5 +1,9 @@
 import type { Assessment, ModelTrace, ModelTraceSpanNode } from '../ModelTrace.types';
 import { getTotalTokens, isV3ModelTraceInfo } from '../ModelTraceExplorer.utils';
+import { getSerializedExpectationValue } from '../assessments-pane/utils';
+import { isInternalAssessmentName } from '../constants';
+import { formatExecutionDuration, spanTimeFormatter } from '../v2/timeline-tree/TimelineTree.utils';
+import { shouldEnableNewEvalRunsUi } from '../../../../common/utils/FeatureUtils';
 
 // Must match the `catalogId` declared in `catalog.json`.
 export const CUSTOM_VIEW_CATALOG_ID = 'https://mlflow.org/model-trace-explorer/custom-view/catalog.json';
@@ -26,7 +30,11 @@ export const getMetricsFromTraceInfo = (info: ModelTrace['info'], assessmentCoun
     const totalTokens = getTotalTokens(info);
     return {
       status: info.state ?? 'STATE_UNSPECIFIED',
-      latency: info.execution_duration ?? 'N/A',
+      latency: info.execution_duration
+        ? shouldEnableNewEvalRunsUi()
+          ? formatExecutionDuration(info.execution_duration)
+          : info.execution_duration
+        : 'N/A',
       totalTokens: totalTokens != null ? totalTokens.toLocaleString() : 'N/A',
       assessments: String(assessmentCount),
     };
@@ -36,7 +44,12 @@ export const getMetricsFromTraceInfo = (info: ModelTrace['info'], assessmentCoun
   // both expose `status` and `execution_time_ms` — no cast needed.
   return {
     status: info.status ?? 'UNKNOWN',
-    latency: typeof info.execution_time_ms === 'number' ? formatLatencyMs(info.execution_time_ms) : 'N/A',
+    latency:
+      typeof info.execution_time_ms === 'number'
+        ? shouldEnableNewEvalRunsUi()
+          ? spanTimeFormatter(info.execution_time_ms * 1000)
+          : formatLatencyMs(info.execution_time_ms)
+        : 'N/A',
     totalTokens: 'N/A',
     assessments: String(assessmentCount),
   };
@@ -91,11 +104,14 @@ const getAssessmentValueAndError = (assessment: Assessment): { value: unknown; e
       return { value: expectation.value };
     }
     if ('serialized_value' in expectation) {
-      return { value: expectation.serialized_value.value };
+      return { value: getSerializedExpectationValue(expectation.serialized_value.value) };
     }
   }
   return { value: undefined, error: assessment.error?.error_message ?? assessment.error?.error_code };
 };
+
+const isVisibleAssessment = (assessment: Assessment): boolean =>
+  assessment.valid !== false && !isInternalAssessmentName(assessment.assessment_name);
 
 // Gathers the trace's raw assessments (trace-level + span-level), deduped by id
 // and skipping invalidated ones. Kept as raw `Assessment`s (not the mapped agent
@@ -108,7 +124,7 @@ export const collectTraceAssessments = (
 ): Assessment[] => {
   const uniqueAssessmentsById = new Map<string, Assessment>();
   const add = (assessment: Assessment) => {
-    if (assessment.valid === false || uniqueAssessmentsById.has(assessment.assessment_id)) {
+    if (!isVisibleAssessment(assessment) || uniqueAssessmentsById.has(assessment.assessment_id)) {
       return;
     }
     uniqueAssessmentsById.set(assessment.assessment_id, assessment);
@@ -132,7 +148,7 @@ export const collectTraceAssessments = (
 export const mapToAgentAssessments = (assessments: Assessment[]): AgentAssessment[] => {
   const uniqueAssessmentsById = new Map<string, AgentAssessment>();
   for (const assessment of assessments) {
-    if (assessment.valid === false || uniqueAssessmentsById.has(assessment.assessment_id)) {
+    if (!isVisibleAssessment(assessment) || uniqueAssessmentsById.has(assessment.assessment_id)) {
       continue;
     }
     const { value, error } = getAssessmentValueAndError(assessment);

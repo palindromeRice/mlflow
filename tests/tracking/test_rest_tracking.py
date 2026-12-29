@@ -28,8 +28,10 @@ from mlflow.data.pandas_dataset import from_pandas
 from mlflow.entities import (
     Dataset,
     DatasetInput,
+    Expectation,
     FallbackConfig,
     FallbackStrategy,
+    Feedback,
     GatewayEndpointModelConfig,
     GatewayModelLinkageType,
     GatewayResourceType,
@@ -90,17 +92,22 @@ from mlflow.tracing.utils import build_otel_context
 from mlflow.utils import mlflow_tags
 from mlflow.utils.file_utils import TempDir, path_to_local_file_uri
 from mlflow.utils.mlflow_tags import (
+    MLFLOW_ARTIFACT_LOCATION,
     MLFLOW_DATASET_CONTEXT,
     MLFLOW_GIT_COMMIT,
     MLFLOW_PARENT_RUN_ID,
     MLFLOW_PROJECT_ENTRY_POINT,
     MLFLOW_SOURCE_NAME,
     MLFLOW_SOURCE_TYPE,
+    MLFLOW_TRACE_ARCHIVAL_FAILURE,
+    MLFLOW_TRACE_ARCHIVE_LOCATION,
+    MLFLOW_TRACE_SPANS_LOCATION,
     MLFLOW_USER,
 )
 from mlflow.utils.os import is_windows
 from mlflow.utils.proto_json_utils import message_to_json
 from mlflow.utils.time import get_current_time_millis
+from mlflow.utils.uri import append_to_uri_path
 
 from tests.helper_functions import get_safe_port
 from tests.integration.utils import invoke_cli_runner
@@ -872,6 +879,16 @@ def test_set_terminated_status(mlflow_client):
     mlflow_client.set_terminated(run_id, "FAILED")
     assert mlflow_client.get_run(run_id).info.status == "FAILED"
     assert mlflow_client.get_run(run_id).info.end_time <= get_current_time_millis()
+
+
+def test_create_run_and_set_terminated_preserve_zero_timestamps(mlflow_client):
+    experiment_id = mlflow_client.create_experiment("Terminator 3")
+    run_id = mlflow_client.create_run(experiment_id, start_time=0).info.run_id
+    mlflow_client.set_terminated(run_id, end_time=0)
+    info = mlflow_client.get_run(run_id).info
+    assert info.status == "FINISHED"
+    assert info.start_time == 0
+    assert info.end_time == 0
 
 
 def test_artifacts(mlflow_client, tmp_path):
@@ -2347,7 +2364,7 @@ def test_upload_artifact_handler_rejects_invalid_requests(mlflow_client):
     response = requests.post(
         f"{mlflow_client.tracking_uri}/ajax-api/2.0/mlflow/upload-artifact", params={}
     )
-    assert_response(response, "Request must specify run_uuid.")
+    assert_response(response, "Request must specify run_id or run_uuid.")
 
     response = requests.post(
         f"{mlflow_client.tracking_uri}/ajax-api/2.0/mlflow/upload-artifact",
@@ -2413,6 +2430,47 @@ def test_upload_artifact_handler(mlflow_client):
     )
     assert response.status_code == 200
     assert response.text == "hello world"
+
+
+def test_upload_artifact_handler_uses_run_id_when_both_params_provided(mlflow_client):
+    # Auth checks `run_id` first, so the handler must write to the same run.
+    experiment_id = mlflow_client.create_experiment("upload_artifacts_test")
+    run1 = mlflow_client.create_run(experiment_id)
+    run2 = mlflow_client.create_run(experiment_id)
+
+    # Upload artifact with both run_id and run_uuid pointing to different runs.
+    # The artifact should go to run1 (the run_id, which is what auth validates).
+    response = requests.post(
+        f"{mlflow_client.tracking_uri}/ajax-api/2.0/mlflow/upload-artifact",
+        params={
+            "run_id": run1.info.run_id,
+            "run_uuid": run2.info.run_id,
+            "path": "test.txt",
+        },
+        data="artifact for run1",
+    )
+    assert response.status_code == 200
+
+    # Verify artifact is in run1
+    response = requests.get(
+        f"{mlflow_client.tracking_uri}/get-artifact",
+        params={
+            "run_id": run1.info.run_id,
+            "path": "test.txt",
+        },
+    )
+    assert response.status_code == 200
+    assert response.text == "artifact for run1"
+
+    # Verify artifact is NOT in run2
+    response = requests.get(
+        f"{mlflow_client.tracking_uri}/get-artifact",
+        params={
+            "run_id": run2.info.run_id,
+            "path": "test.txt",
+        },
+    )
+    assert response.status_code == 404
 
 
 def test_graphql_handler(mlflow_client):
@@ -2848,6 +2906,38 @@ def test_delete_traces(mlflow_client):
     assert deleted_count == 1
     assert not _is_trace_exists(request_id_1)
     assert _is_trace_exists(request_id_2)
+
+
+def test_start_trace_drops_system_managed_tags(mlflow_client):
+    experiment_id = mlflow_client.create_experiment("test_start_trace_drops_system_tags")
+    store = mlflow_client._tracking_client.store
+
+    trace_info = store.start_trace(
+        TraceInfo(
+            trace_id="tr-system-tags",
+            trace_location=TraceLocation.from_experiment_id(experiment_id),
+            request_time=1234,
+            state=TraceState.OK,
+            tags={
+                MLFLOW_ARTIFACT_LOCATION: "client-value",
+                MLFLOW_TRACE_SPANS_LOCATION: "client-value",
+                MLFLOW_TRACE_ARCHIVE_LOCATION: "client-value",
+                MLFLOW_TRACE_ARCHIVAL_FAILURE: "client-value",
+                "user.tag": "kept",
+            },
+        )
+    )
+
+    assert trace_info.tags["user.tag"] == "kept"
+    assert trace_info.tags[MLFLOW_ARTIFACT_LOCATION] == append_to_uri_path(
+        mlflow_client.get_experiment(experiment_id).artifact_location,
+        "traces",
+        "tr-system-tags",
+        "artifacts",
+    )
+    assert MLFLOW_TRACE_SPANS_LOCATION not in trace_info.tags
+    assert MLFLOW_TRACE_ARCHIVE_LOCATION not in trace_info.tags
+    assert MLFLOW_TRACE_ARCHIVAL_FAILURE not in trace_info.tags
 
 
 def test_calculate_trace_filter_correlation(mlflow_client, store_type):
@@ -3408,6 +3498,15 @@ def test_search_logged_models(mlflow_client: MlflowClient):
 
     assert [m.name for m in models] == [model_1.name]
 
+    # datasets without the optional digest
+    for filter_string in (None, "metrics.metric > 0"):
+        models = mlflow_client.search_logged_models(
+            experiment_ids=[exp_id],
+            filter_string=filter_string,
+            datasets=[{"dataset_name": "dataset"}],
+        )
+        assert [m.name for m in models] == [model_1.name]
+
     # order_by
     models = mlflow_client.search_logged_models(
         experiment_ids=[exp_id],
@@ -3637,6 +3736,80 @@ def test_assessments_end_to_end(mlflow_client):
         assert delete_resp.status_code == 200
 
 
+@pytest.mark.parametrize("value", [42, 2**53 + 1])
+def test_int_expectation_keeps_its_value_through_tracking_server(mlflow_client, value):
+    mlflow.set_tracking_uri(mlflow_client.tracking_uri)
+    experiment_id = mlflow_client.create_experiment("int_expectation_test")
+    trace_info = mlflow_client.start_trace(name="test_trace", experiment_id=experiment_id)
+    mlflow_client.end_trace(request_id=trace_info.request_id)
+    mlflow.flush_trace_async_logging()
+    trace_id = trace_info.request_id
+
+    logged = mlflow.log_expectation(trace_id=trace_id, name="expected_count", value=value)
+    assert logged.value == value
+    assert isinstance(logged.value, int)
+
+    [assessment] = mlflow.get_trace(trace_id).info.assessments
+    assert assessment.value == value
+    assert isinstance(assessment.value, int)
+
+    mlflow.update_assessment(
+        trace_id=trace_id,
+        assessment_id=logged.assessment_id,
+        assessment=Expectation(name="expected_count", value=value + 1),
+    )
+    [assessment] = mlflow.get_trace(trace_id).info.assessments
+    assert assessment.value == value + 1
+    assert isinstance(assessment.value, int)
+
+
+def test_int_feedback_keeps_its_value_through_tracking_server(mlflow_client):
+    mlflow.set_tracking_uri(mlflow_client.tracking_uri)
+    experiment_id = mlflow_client.create_experiment("int_feedback_test")
+    trace_info = mlflow_client.start_trace(name="test_trace", experiment_id=experiment_id)
+    mlflow_client.end_trace(request_id=trace_info.request_id)
+    mlflow.flush_trace_async_logging()
+    trace_id = trace_info.request_id
+
+    def read_values():
+        return {a.name: a.value for a in mlflow.get_trace(trace_id).info.assessments}
+
+    values = {"rating": 4, "big": 2**53 + 1, "detail": {"rating": 4, "ids": [1, 2]}}
+    logged = {
+        name: mlflow.log_feedback(trace_id=trace_id, name=name, value=value)
+        for name, value in values.items()
+    }
+    # `json.dumps` tells `4` from `4.0`, at any depth
+    assert json.dumps({name: a.value for name, a in logged.items()}) == json.dumps(values)
+    assert json.dumps(read_values(), sort_keys=True) == json.dumps(values, sort_keys=True)
+
+    traces = mlflow.search_traces(
+        locations=[experiment_id], filter_string="feedback.rating = '4'", return_type="list"
+    )
+    assert len(traces) == 1
+
+    rating_id = logged["rating"].assessment_id
+    mlflow.update_assessment(
+        trace_id=trace_id, assessment_id=rating_id, assessment=Feedback(name="rating", value=5)
+    )
+    assert json.dumps(read_values()["rating"]) == "5"
+
+    # A client that predates `serialized_value`, such as the UI, sends only `value`
+    response = requests.patch(
+        f"{mlflow_client.tracking_uri}/api/3.0/mlflow/traces/{trace_id}/assessments/{rating_id}",
+        json={
+            "assessment": {
+                "assessment_id": rating_id,
+                "trace_id": trace_id,
+                "feedback": {"value": 3},
+            },
+            "update_mask": "feedback",
+        },
+    )
+    assert response.status_code == 200
+    assert json.dumps(read_values()["rating"]) == "3.0"
+
+
 def test_graphql_nan_metric_handling(mlflow_client):
     experiment_id = mlflow_client.create_experiment("test_graphql_nan_metrics")
     created_run = mlflow_client.create_run(experiment_id)
@@ -3764,7 +3937,31 @@ def test_search_evaluation_datasets(mlflow_client, store_type):
     assert names == sorted(names)
 
 
-def test_evaluation_dataset_tag_operations(mlflow_client, store_type):
+@pytest.mark.parametrize(
+    "key",
+    [
+        "new_tag",
+        "hash#key",
+        "query?key",
+        "percent%key",
+        "space key",
+        "a/b",
+        "/leading",
+        "//leading",
+        "a//b",
+        "trailing/",
+        "literal%2Fkey",
+        "literal%252Fkey",
+        "資料",
+        "資料/品質",
+        "a&b=+c",
+        "../relative",
+        ".",
+        "..",
+        "",
+    ],
+)
+def test_evaluation_dataset_tag_operations(mlflow_client, store_type, key):
     if store_type == "file":
         pytest.skip("Evaluation datasets not supported for FileStore")
 
@@ -3776,18 +3973,72 @@ def test_evaluation_dataset_tag_operations(mlflow_client, store_type):
         tags={"initial": "value", "env": "dev"},
     )
 
-    mlflow_client.set_dataset_tags(dataset.dataset_id, {"env": "staging", "new_tag": "new_value"})
+    mlflow_client.set_dataset_tags(dataset.dataset_id, {"env": "staging", key: "new_value"})
 
     updated = mlflow_client.get_dataset(dataset.dataset_id)
     assert updated.tags["initial"] == "value"  # Original tag preserved
     assert updated.tags["env"] == "staging"  # Updated tag
-    assert updated.tags["new_tag"] == "new_value"  # New tag added
+    assert updated.tags[key] == "new_value"
 
-    mlflow_client.delete_dataset_tag(dataset.dataset_id, "new_tag")
+    mlflow_client.delete_dataset_tag(dataset.dataset_id, key)
+    mlflow_client.delete_dataset_tag(dataset.dataset_id, key)
 
     final = mlflow_client.get_dataset(dataset.dataset_id)
-    assert "new_tag" not in final.tags
+    assert key not in final.tags
+    assert final.tags["initial"] == "value"
     assert final.tags["env"] == "staging"  # Other tags preserved
+
+
+def test_set_evaluation_dataset_tags_none_removes_tag(mlflow_client, store_type):
+    if store_type == "file":
+        pytest.skip("Evaluation datasets not supported for FileStore")
+
+    experiment_id = mlflow_client.create_experiment("eval_tags_none_test")
+    dataset = mlflow_client.create_dataset(
+        name="tag_none_dataset",
+        experiment_id=experiment_id,
+        tags={"initial": "value", "env": "dev"},
+    )
+
+    mlflow_client.set_dataset_tags(dataset.dataset_id, {"env": None, "team": "ml"})
+
+    updated = mlflow_client.get_dataset(dataset.dataset_id)
+    assert "env" not in updated.tags
+    assert updated.tags["initial"] == "value"
+    assert updated.tags["team"] == "ml"
+
+
+def test_evaluation_dataset_tag_deletion_preserves_distinct_keys(mlflow_client, store_type):
+    if store_type == "file":
+        pytest.skip("Evaluation datasets not supported for FileStore")
+
+    experiment_id = mlflow_client.create_experiment("distinct_tag_keys")
+    tags = dict.fromkeys(["a", "a#b", "a?b", "a/b", "a%2Fb", "a%252Fb"], "value")
+    dataset = mlflow_client.create_dataset(
+        name="distinct_tags", experiment_id=experiment_id, tags=tags
+    )
+    expected_tags = dict(dataset.tags)
+    for key in ["a#b", "a?b", "a/b", "a%2Fb", "a%252Fb"]:
+        mlflow_client.delete_dataset_tag(dataset.dataset_id, key)
+        del expected_tags[key]
+        assert mlflow_client.get_dataset(dataset.dataset_id).tags == expected_tags
+
+
+@pytest.mark.parametrize("prefix", ["api", "ajax-api"])
+def test_evaluation_dataset_tag_deletion_legacy_route(mlflow_client, store_type, prefix):
+    if store_type == "file":
+        pytest.skip("Evaluation datasets not supported for FileStore")
+
+    experiment_id = mlflow_client.create_experiment("legacy_tag_route")
+    dataset = mlflow_client.create_dataset(
+        name="legacy_tags", experiment_id=experiment_id, tags={"legacy": "value", "keep": "value"}
+    )
+    expected_tags = {key: value for key, value in dataset.tags.items() if key != "legacy"}
+    response = requests.delete(
+        f"{mlflow_client.tracking_uri}/{prefix}/3.0/mlflow/datasets/{dataset.dataset_id}/tags/legacy"
+    )
+    assert response.status_code == 200
+    assert mlflow_client.get_dataset(dataset.dataset_id).tags == expected_tags
 
 
 def test_evaluation_dataset_delete(mlflow_client, store_type):
@@ -3872,6 +4123,26 @@ def test_evaluation_dataset_upsert_records(mlflow_client, store_type):
         json={"records": json.dumps(initial_records)},
     )
     assert response.status_code != 200
+
+
+def test_evaluation_dataset_merge_records_in_chunks(mlflow_client, store_type):
+    if store_type == "file":
+        pytest.skip("Evaluation datasets not supported for FileStore")
+    mlflow.set_tracking_uri(mlflow_client.tracking_uri)
+    experiment_id = mlflow_client.create_experiment("merge_records_chunks_test")
+    dataset = create_dataset(name="chunked_merge_dataset", experiment_id=experiment_id)
+
+    records = [
+        {"inputs": {"question": f"q{i}"}, "expectations": {"answer": f"a{i}"}} for i in range(2500)
+    ]
+    dataset.merge_records(records)
+
+    fetched = mlflow_client.get_dataset(dataset.dataset_id)
+    assert len(fetched.to_df()) == 2500
+    assert dataset.digest == fetched.digest
+    assert dataset.schema == fetched.schema
+    assert dataset.profile == fetched.profile
+    assert json.loads(fetched.profile)["num_records"] == 2500
 
 
 def test_add_dataset_to_experiments_rest_tracking(mlflow_client, store_type):
