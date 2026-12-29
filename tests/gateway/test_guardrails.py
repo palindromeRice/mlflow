@@ -1,17 +1,37 @@
+import asyncio
 import json
+import threading
 import uuid
 from typing import Any
 from unittest import mock
 
+import aiohttp
 import pytest
+import requests
+from packaging.version import Version
 
 import mlflow
-from mlflow.entities import SpanType
+from mlflow.entities import SpanStatusCode, SpanType
 from mlflow.entities.assessment import Feedback
 from mlflow.entities.gateway_guardrail import GuardrailAction, GuardrailStage
-from mlflow.gateway.guardrails import GuardrailViolation, JudgeGuardrail
+from mlflow.exceptions import MlflowException
+from mlflow.gateway.budget import _compute_cost_from_child_spans
+from mlflow.gateway.guardrails import (
+    GuardrailViolation,
+    JudgeGuardrail,
+    UnsupportedGuardrailScorerError,
+)
+from mlflow.genai.judges import ModelAPI, make_judge
+from mlflow.genai.scorers.llm_backend import ScorerLLMClient
+from mlflow.genai.utils.gateway_utils import _resolve_gateway_uri
 from mlflow.tracing.client import TracingClient
+from mlflow.tracing.constant import CostKey, SpanAttributeKey
 from mlflow.types.chat import ChatCompletionResponse
+from mlflow.utils.workspace_context import (
+    clear_server_request_workspace,
+    set_server_request_workspace,
+)
+from mlflow.utils.workspace_utils import WORKSPACE_HEADER_NAME
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -158,11 +178,161 @@ async def test_after_sanitization_rewrites_response():
 
 
 @pytest.mark.asyncio
-async def test_sanitization_without_endpoint_raises():
+@pytest.mark.parametrize(
+    ("action_llm_url", "action_endpoint_name", "match"),
+    [
+        ("http://127.0.0.1:5000", None, "requires an action endpoint"),
+        (None, "ep-sanitizer", "reported no TCP address"),
+    ],
+)
+async def test_sanitization_without_endpoint_or_server_address_raises(
+    action_llm_url, action_endpoint_name, match
+):
     scorer = _SimpleScorer(_feedback(value=False, rationale="issue found"))
-    guard = JudgeGuardrail(scorer, GuardrailStage.BEFORE, GuardrailAction.SANITIZATION, "test")
-    with pytest.raises(GuardrailViolation, match="action_llm_url"):
+    guard = JudgeGuardrail(
+        scorer,
+        GuardrailStage.BEFORE,
+        GuardrailAction.SANITIZATION,
+        "test",
+        action_llm_url=action_llm_url,
+        action_endpoint_name=action_endpoint_name,
+    )
+    with pytest.raises(GuardrailViolation, match=match):
         await guard.process_request(_make_request())
+
+
+# A 253-character DNS name, the longest allowed.
+_LONGEST_HOST_NAME = ".".join(["a" * 63] * 3 + ["a" * 61])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action_llm_url", "host_header", "expected_server_hostname"),
+    [
+        ("http://127.0.0.1:5000", "mlflow.example.com", None),
+        ("https://127.0.0.1:5000", "mlflow.example.com:8443", "mlflow.example.com"),
+        ("https://127.0.0.1:5000", None, None),
+        ("https://127.0.0.1:5000", _LONGEST_HOST_NAME, _LONGEST_HOST_NAME),
+        ("https://127.0.0.1:5000", f"{_LONGEST_HOST_NAME}.", f"{_LONGEST_HOST_NAME}."),
+    ],
+)
+async def test_sanitization_sends_host_and_tls_server_hostname(
+    action_llm_url, host_header, expected_server_hostname
+):
+    scorer = _SimpleScorer(_feedback(value=False, rationale="contains PII"))
+    guard = JudgeGuardrail(
+        scorer,
+        GuardrailStage.BEFORE,
+        GuardrailAction.SANITIZATION,
+        "test",
+        action_llm_url=action_llm_url,
+        action_endpoint_name="ep-sanitizer",
+        host_header=host_header,
+    )
+    send = _send_request_returning(_make_request("cleaned"))
+    with mock.patch("mlflow.gateway.guardrails.send_request", send):
+        await guard.process_request(_make_request("raw"))
+
+    kwargs = send.call_args.kwargs
+    assert kwargs["base_url"] == action_llm_url
+    assert kwargs["server_hostname"] == expected_server_hostname
+    assert kwargs["headers"].get("Host") == host_header
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workspace", ["team-a", None])
+async def test_sanitization_sends_request_workspace(workspace):
+    scorer = _SimpleScorer(_feedback(value=False, rationale="contains PII"))
+    guard = JudgeGuardrail(
+        scorer,
+        GuardrailStage.BEFORE,
+        GuardrailAction.SANITIZATION,
+        "test",
+        action_llm_url="http://127.0.0.1:5000",
+        action_endpoint_name="ep-sanitizer",
+    )
+    send = _send_request_returning(_make_request("cleaned"))
+    set_server_request_workspace(workspace)
+    try:
+        with mock.patch("mlflow.gateway.guardrails.send_request", send):
+            await guard.process_request(_make_request("raw"))
+    finally:
+        clear_server_request_workspace()
+
+    assert send.call_args.kwargs["headers"].get(WORKSPACE_HEADER_NAME) == workspace
+
+
+@pytest.mark.asyncio
+async def test_sanitization_tls_requires_aiohttp_server_hostname_support(monkeypatch):
+    monkeypatch.setattr("mlflow.gateway.guardrails._AIOHTTP_VERSION", Version("3.8.6"))
+    scorer = _SimpleScorer(_feedback(value=False, rationale="contains PII"))
+    guard = JudgeGuardrail(
+        scorer,
+        GuardrailStage.BEFORE,
+        GuardrailAction.SANITIZATION,
+        "test",
+        action_llm_url="https://127.0.0.1:5000",
+        action_endpoint_name="ep-sanitizer",
+        host_header="mlflow.example.com",
+    )
+    with pytest.raises(GuardrailViolation, match=r"needs aiohttp>=3\.9"):
+        await guard.process_request(_make_request())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        aiohttp.ClientConnectionError("Cannot connect to host 127.0.0.1:5000"),
+        asyncio.TimeoutError(),
+    ],
+)
+async def test_sanitization_request_error_raises_violation(error):
+    scorer = _SimpleScorer(_feedback(value=False, rationale="issue"))
+    guard = JudgeGuardrail(
+        scorer,
+        GuardrailStage.BEFORE,
+        GuardrailAction.SANITIZATION,
+        "test",
+        action_llm_url="http://127.0.0.1:5000",
+        action_endpoint_name="ep-sanitizer",
+    )
+    with (
+        mock.patch("mlflow.gateway.guardrails.send_request", side_effect=error),
+        pytest.raises(GuardrailViolation, match="could not reach the action endpoint") as exc_info,
+    ):
+        await guard.process_request(_make_request())
+    assert "127.0.0.1" not in exc_info.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "host_header",
+    [
+        "10.[",
+        f"10.{'a' * 64}.example.com",
+        "mlflow\x00.example.com",
+        f"{_LONGEST_HOST_NAME}a",
+    ],
+)
+async def test_sanitization_tls_rejects_unusable_host(host_header):
+    scorer = _SimpleScorer(_feedback(value=False, rationale="issue"))
+    guard = JudgeGuardrail(
+        scorer,
+        GuardrailStage.BEFORE,
+        GuardrailAction.SANITIZATION,
+        "test",
+        action_llm_url="https://127.0.0.1:5000",
+        action_endpoint_name="ep-sanitizer",
+        host_header=host_header,
+    )
+    send = _send_request_returning(_make_request("cleaned"))
+    with (
+        mock.patch("mlflow.gateway.guardrails.send_request", send),
+        pytest.raises(GuardrailViolation, match="could not use the request's host"),
+    ):
+        await guard.process_request(_make_request())
+    send.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -452,7 +622,7 @@ async def test_empty_choices_response():
 
 @pytest.mark.asyncio
 async def test_from_entity():
-    mock_serialized_scorer = mock.MagicMock()
+    mock_serialized_scorer = {"name": "safety-guard"}
     mock_scorer_version = mock.MagicMock()
     mock_scorer_version.serialized_scorer = mock_serialized_scorer
 
@@ -481,7 +651,7 @@ async def test_from_entity():
 
 
 def test_from_entity_with_action_endpoint():
-    mock_serialized_scorer = mock.MagicMock()
+    mock_serialized_scorer = {"name": "sanitizer-guard"}
     mock_scorer_version = mock.MagicMock()
     mock_scorer_version.serialized_scorer = mock_serialized_scorer
 
@@ -496,41 +666,271 @@ def test_from_entity_with_action_endpoint():
         "mlflow.genai.scorers.Scorer.model_validate",
         return_value=_SimpleScorer(_feedback(value=True)),
     ):
-        guard = JudgeGuardrail.from_entity(entity, server_url="http://localhost:5000")
+        guard = JudgeGuardrail.from_entity(
+            entity, gateway_uri="http://127.0.0.1:5000", host_header="mlflow.example.com"
+        )
 
-    assert guard.action_llm_url == "http://localhost:5000"
+    assert guard.action_llm_url == "http://127.0.0.1:5000"
     assert guard.action_endpoint_name == "my-ep"
+    assert guard.host_header == "mlflow.example.com"
 
 
-def test_from_entity_rewrites_gateway_model_uri():
-    """gateway:/ model URIs are kept as gateway:/ but given an explicit base_url so
-    _get_provider_instance can skip _resolve_gateway_uri(), which fails when
-    MLFLOW_TRACKING_URI is the backend store URI (e.g. sqlite://) inside the server process.
-    """
-    from mlflow.genai.judges.instructions_judge import InstructionsJudge
-
-    mock_instructions_judge = mock.MagicMock(spec=InstructionsJudge)
-    mock_instructions_judge.model = "gateway:/my-judge-ep"
-    mock_instructions_judge.name = "my-judge"
-    mock_instructions_judge._instructions = "Is this safe? {{ inputs }}"
-    mock_instructions_judge._feedback_value_type = None
-    mock_instructions_judge._inference_params = None
-
+def test_from_entity_rejects_custom_code_scorer():
     entity = mock.MagicMock()
-    entity.scorer.serialized_scorer = {}
+    entity.scorer.serialized_scorer = {
+        "name": "custom",
+        "call_source": "return True",
+        "call_signature": "(outputs)",
+        "original_func_name": "custom",
+    }
+    entity.stage = GuardrailStage.BEFORE
+    entity.action = GuardrailAction.VALIDATION
+
+    with pytest.raises(UnsupportedGuardrailScorerError, match="gateway guardrails do not support"):
+        JudgeGuardrail.from_entity(entity)
+
+
+def _judge_entity(judge):
+    entity = mock.MagicMock()
+    entity.scorer.serialized_scorer = json.loads(json.dumps(judge.model_dump()))
     entity.name = "safety-guard"
     entity.stage = GuardrailStage.BEFORE
     entity.action = GuardrailAction.VALIDATION
     entity.action_endpoint_name = None
+    return entity
+
+
+@pytest.fixture
+def in_server_tracking_uri(monkeypatch):
+    # Inside the server process, the tracking URI is the backend store, not an HTTP URL.
+    monkeypatch.delenv("MLFLOW_GATEWAY_URI", raising=False)
+    with mock.patch(
+        "mlflow.genai.utils.gateway_utils.get_tracking_uri", return_value="sqlite:///mlflow.db"
+    ):
+        yield
+
+
+def test_from_entity_keeps_gateway_judge_as_registered():
+    judge = make_judge(
+        name="jev",
+        instructions="Is {{ inputs }} safe?",
+        model="gateway:/jev",
+        model_api="decisions",
+        feedback_value_type=bool,
+    )
+
+    guard = JudgeGuardrail.from_entity(
+        _judge_entity(judge),
+        gateway_uri="http://127.0.0.1:5000",
+    )
+
+    assert guard.scorer.model == "gateway:/jev"
+    assert guard.scorer.model_api == ModelAPI.DECISIONS
+    assert guard.scorer._base_url is None
+
+
+def test_gateway_decisions_judge_calls_system_one_on_server(in_server_tracking_uri):
+    judge = make_judge(
+        name="jev",
+        instructions="Is {{ inputs }} safe?",
+        model="gateway:/jev",
+        model_api="decisions",
+        feedback_value_type=bool,
+    )
+    guard = JudgeGuardrail.from_entity(_judge_entity(judge), gateway_uri="http://127.0.0.1:5000")
+    response = mock.Mock(status_code=200)
+    response.json.return_value = {
+        "model": "jev-1.14.0",
+        "answers": {"evaluation": {"type": "noul", "noul": 0.9}},
+    }
 
     with mock.patch(
-        "mlflow.genai.scorers.Scorer.model_validate", return_value=mock_instructions_judge
-    ):
-        guard = JudgeGuardrail.from_entity(entity, server_url="http://localhost:5000")
+        "mlflow.genai.judges.typesafe.http_request", return_value=response
+    ) as http_request:
+        result = guard._invoke_judge(inputs=_make_request())
 
-    assert isinstance(guard.scorer, InstructionsJudge)
-    assert guard.scorer.model == "gateway:/my-judge-ep"
-    assert guard.scorer._base_url == "http://localhost:5000/gateway/mlflow/v1/chat/completions"
+    assert result.value is True
+    http_request.assert_called_once()
+    assert http_request.call_args.kwargs["host_creds"].host == "http://127.0.0.1:5000"
+    assert http_request.call_args.kwargs["endpoint"] == "/gateway/typesafe/v1/systemone"
+
+
+def test_gateway_chat_judge_resolves_server_on_server(in_server_tracking_uri):
+    judge = make_judge(
+        name="safe",
+        instructions="Is {{ inputs }} safe?",
+        model="gateway:/chat-judge",
+        feedback_value_type=bool,
+    )
+    guard = JudgeGuardrail.from_entity(_judge_entity(judge), gateway_uri="http://127.0.0.1:5000")
+
+    def invoke_chat(**kwargs):
+        assert kwargs["base_url"] is None
+        assert _resolve_gateway_uri() == "http://127.0.0.1:5000"
+        return Feedback(name="safe", value=True)
+
+    with mock.patch(
+        "mlflow.genai.judges.instructions_judge.invoke_judge_model", side_effect=invoke_chat
+    ):
+        result = guard._invoke_judge(inputs=_make_request())
+
+    assert result.value is True
+    with pytest.raises(MlflowException, match="Gateway provider requires an HTTP"):
+        _resolve_gateway_uri()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("usage_tracking", [True, False])
+@pytest.mark.parametrize("stage", [GuardrailStage.BEFORE, GuardrailStage.AFTER])
+async def test_gateway_chat_judge_sends_caller_credentials(
+    in_server_tracking_uri, monkeypatch, stage, usage_tracking
+):
+    monkeypatch.delenv("MLFLOW_TRACKING_USERNAME", raising=False)
+    monkeypatch.delenv("MLFLOW_TRACKING_PASSWORD", raising=False)
+    judge = make_judge(
+        name="safe",
+        instructions="Is {{ inputs }} safe?",
+        model="gateway:/chat-judge",
+        feedback_value_type=str,
+    )
+    entity = _judge_entity(judge)
+    entity.stage = stage
+    guard = JudgeGuardrail.from_entity(entity, gateway_uri="http://127.0.0.1:5000")
+    auth_headers = {"x-mlflow-authorization": "Basic caller", "authorization": "Bearer agent-key"}
+    response = mock.Mock(status_code=200)
+    response.json.return_value = {
+        "id": "1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "chat-judge",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": '{"result": "yes", "rationale": "ok"}'},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+
+    with mock.patch(
+        "mlflow.genai.judges.adapters.utils.requests.post", return_value=response
+    ) as mock_post:
+        kwargs = {"auth_headers": auth_headers, "usage_tracking": usage_tracking}
+        if stage == GuardrailStage.BEFORE:
+            await guard.process_request(_make_request(), **kwargs)
+        else:
+            await guard.process_response(_make_request(), _make_response(), **kwargs)
+
+    mock_post.assert_called_once()
+    assert mock_post.call_args.kwargs["url"].startswith("http://127.0.0.1:5000/gateway/")
+    assert auth_headers.items() <= mock_post.call_args.kwargs["headers"].items()
+
+
+@pytest.mark.parametrize(
+    ("server_env", "expected"),
+    [
+        ({}, {"authorization": "Bearer caller", "cookie": ""}),
+        ({"MLFLOW_TRACKING_USERNAME": "u", "MLFLOW_TRACKING_PASSWORD": "p"}, {}),
+        ({"MLFLOW_TRACKING_TOKEN": "server-token"}, {}),
+    ],
+)
+def test_gateway_decisions_judge_sends_caller_credentials(
+    in_server_tracking_uri, monkeypatch, server_env, expected
+):
+    for name in ("USERNAME", "PASSWORD", "TOKEN", "AUTH"):
+        monkeypatch.delenv(f"MLFLOW_TRACKING_{name}", raising=False)
+    for name, value in server_env.items():
+        monkeypatch.setenv(name, value)
+    judge = make_judge(
+        name="jev",
+        instructions="Is {{ inputs }} safe?",
+        model="gateway:/jev",
+        model_api="decisions",
+        feedback_value_type=bool,
+    )
+    guard = JudgeGuardrail.from_entity(_judge_entity(judge), gateway_uri="http://127.0.0.1:5000")
+    response = mock.Mock(status_code=200)
+    response.json.return_value = {
+        "model": "jev-1.14.0",
+        "answers": {"evaluation": {"type": "noul", "noul": 0.9}},
+    }
+
+    with mock.patch(
+        "mlflow.genai.judges.typesafe.http_request", return_value=response
+    ) as http_request:
+        guard._invoke_judge(inputs=_make_request(), auth_headers={"authorization": "Bearer caller"})
+
+    http_request.assert_called_once()
+    headers = http_request.call_args.kwargs["extra_headers"]
+    assert {k: v for k, v in headers.items() if k in ("authorization", "cookie")} == expected
+
+
+def _chat_judge():
+    return make_judge(
+        name="safe",
+        instructions="Is {{ inputs }} safe?",
+        model="gateway:/chat-judge",
+        feedback_value_type=str,
+    )
+
+
+def _decisions_judge():
+    return make_judge(
+        name="jev",
+        instructions="Is {{ inputs }} safe?",
+        model="gateway:/jev",
+        model_api="decisions",
+        feedback_value_type=bool,
+    )
+
+
+def _third_party_scorer():
+    # Third-party scorers call the model through this client.
+    return lambda inputs: ScorerLLMClient("gateway:/chat-judge").complete_prompt(str(inputs))
+
+
+@pytest.mark.parametrize("make_scorer", [_chat_judge, _decisions_judge, _third_party_scorer])
+@pytest.mark.parametrize(
+    ("auth_headers", "expected"),
+    [
+        ({"authorization": "Bearer caller"}, "Bearer caller"),
+        ({"cookie": "session=caller"}, None),
+    ],
+)
+def test_gateway_judge_caller_credentials_take_precedence_over_netrc(
+    in_server_tracking_uri, monkeypatch, tmp_path, make_scorer, auth_headers, expected
+):
+    for name in ("USERNAME", "PASSWORD", "TOKEN", "AUTH"):
+        monkeypatch.delenv(f"MLFLOW_TRACKING_{name}", raising=False)
+    netrc = tmp_path / "netrc"
+    netrc.write_text("default login netrc-user password netrc-password\n")
+    netrc.chmod(0o600)
+    monkeypatch.setenv("NETRC", str(netrc))
+    guard = JudgeGuardrail(
+        scorer=make_scorer(),
+        stage=GuardrailStage.BEFORE,
+        action=GuardrailAction.VALIDATION,
+        name="safety-guard",
+        gateway_uri="http://127.0.0.1:5000",
+    )
+
+    with (
+        mock.patch.object(
+            requests.Session,
+            "send",
+            autospec=True,
+            side_effect=requests.ConnectionError("refused"),
+        ) as send,
+        mock.patch("mlflow.genai.judges.adapters.utils._sleep_with_backoff") as mock_sleep,
+        pytest.raises((MlflowException, requests.ConnectionError), match="refused"),
+    ):
+        guard._invoke_judge(inputs=_make_request(), auth_headers=auth_headers)
+
+    # Skip unrelated requests, such as the model catalog and telemetry config fetches.
+    judge_calls = [c for c in send.call_args_list if c.args[1].url.startswith(guard.gateway_uri)]
+    assert judge_calls[-1].args[1].headers.get("Authorization") == expected
+    assert mock_sleep.call_count == len(judge_calls) - 1
 
 
 def test_from_entity_does_not_rewrite_non_gateway_model_uri():
@@ -553,7 +953,7 @@ def test_from_entity_does_not_rewrite_non_gateway_model_uri():
     with mock.patch(
         "mlflow.genai.scorers.Scorer.model_validate", return_value=mock_instructions_judge
     ):
-        guard = JudgeGuardrail.from_entity(entity, server_url="http://localhost:5000")
+        guard = JudgeGuardrail.from_entity(entity, gateway_uri="http://127.0.0.1:5000")
 
     assert guard.scorer is mock_instructions_judge
 
@@ -574,6 +974,46 @@ def _get_span_map(experiment_id):
     traces = TracingClient().search_traces(locations=[experiment_id])
     assert len(traces) == 1, f"Expected 1 trace, got {len(traces)}"
     return {s.name: s for s in traces[0].data.spans}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", [GuardrailStage.BEFORE, GuardrailStage.AFTER])
+@pytest.mark.parametrize("late_error", [False, True])
+async def test_cancelled_judge_records_usage_before_ending_spans(
+    tracing_experiment, stage, late_error
+):
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    finish = threading.Event()
+
+    def score(**kwargs):
+        with mlflow.start_span("judge-model", span_type=SpanType.LLM) as span:
+            loop.call_soon_threadsafe(started.set)
+            assert finish.wait(timeout=5)
+            span.set_attribute(SpanAttributeKey.LLM_COST, {CostKey.TOTAL_COST: 1.8})
+        if late_error:
+            raise RuntimeError("Judge failed after disconnect")
+        return True
+
+    guard = JudgeGuardrail(score, stage, GuardrailAction.VALIDATION, "safety")
+    with mlflow.start_span("gateway") as root:
+        if stage == GuardrailStage.BEFORE:
+            call = guard.process_request(_make_request(), usage_tracking=True)
+        else:
+            call = guard.process_response(_make_request(), _make_response(), usage_tracking=True)
+        task = asyncio.create_task(call)
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel("client disconnected")
+        loop.call_soon(finish.set)
+        with pytest.raises(asyncio.CancelledError, match="client disconnected"):
+            await asyncio.wait_for(task, timeout=5)
+
+        assert _compute_cost_from_child_spans(root.trace_id) == 1.8
+
+    spans = _get_span_map(tracing_experiment)
+    assert spans["guardrail/safety"].status.status_code == SpanStatusCode.ERROR
+    assert spans["judge"].status.status_code == SpanStatusCode.ERROR
+    assert spans["judge-model"].end_time_ns <= spans["judge"].end_time_ns
 
 
 @pytest.mark.asyncio

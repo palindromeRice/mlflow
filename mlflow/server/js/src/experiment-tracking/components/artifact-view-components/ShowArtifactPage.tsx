@@ -8,6 +8,7 @@
 import React, { Component } from 'react';
 import {
   getExtension,
+  getBasename,
   IMAGE_EXTENSIONS,
   TEXT_EXTENSIONS,
   MAP_EXTENSIONS,
@@ -19,9 +20,9 @@ import {
   MARKDOWN_EXTENSIONS,
 } from '../../../common/utils/FileUtils';
 import { getLoggedModelPathsFromTags, getLoggedTablesFromTags } from '../../../common/utils/TagUtils';
-import { ONE_MB } from '../../constants';
+import { MLMODEL_FILE_NAME, ONE_MB } from '../../constants';
 import ShowArtifactImageView from './ShowArtifactImageView';
-import ShowArtifactTextView from './ShowArtifactTextView';
+import ShowArtifactTextView, { VERY_LARGE_ARTIFACT_SIZE } from './ShowArtifactTextView';
 import { LazyShowArtifactMapView } from './LazyShowArtifactMapView';
 import ShowArtifactHtmlView from './ShowArtifactHtmlView';
 import { LazyShowArtifactPdfView } from './LazyShowArtifactPdfView';
@@ -37,7 +38,6 @@ import { Empty, Spacer } from '@databricks/design-system';
 import { LazyShowArtifactAudioView } from './LazyShowArtifactAudioView';
 import type { LoggedModelArtifactViewerProps } from './ArtifactViewComponents.types';
 import { LazyShowArtifactVideoView } from './LazyShowArtifactVideoView';
-import type { KeyValueEntity } from '../../../common/types';
 import { LazyShowArtifactMarkdownView } from './LazyShowArtifactMarkdownView';
 
 const MAX_PREVIEW_ARTIFACT_SIZE_MB = 20;
@@ -51,29 +51,28 @@ type ShowArtifactPageProps = {
   runTags?: any;
   modelVersions?: any[];
   showArtifactLoggedTableView?: boolean;
-  entityTags?: Partial<KeyValueEntity>[];
 } & LoggedModelArtifactViewerProps;
 
 class ShowArtifactPage extends Component<ShowArtifactPageProps> {
   render() {
     if (this.props.path) {
-      const { loggedModelId, isLoggedModelsMode, path, runUuid, experimentId, entityTags } = this.props;
+      const { artifactRootUri, loggedModelId, isLoggedModelsMode, path, runUuid } = this.props;
       const commonArtifactProps = {
+        artifactRootUri,
         loggedModelId,
         isLoggedModelsMode,
         path,
         runUuid,
-        experimentId,
-        entityTags,
       };
 
-      const normalizedExtension = getExtension(this.props.path);
+      const normalizedExtension = getExtension(path);
+      const isMLmodelFile = !this.props.isDirectory && getBasename(path) === MLMODEL_FILE_NAME;
+      const modelPath = isMLmodelFile ? path.split('/').slice(0, -1).join('/') : path;
+      const modelSourceSuffix = modelPath ? `/artifacts/${modelPath}` : '/artifacts';
       let registeredModelLink;
       const { modelVersions } = this.props;
       if (modelVersions) {
-        const [registeredModel] = modelVersions.filter((model) =>
-          model.source.endsWith(`artifacts/${normalizedExtension}`),
-        );
+        const registeredModel = modelVersions.find((model) => model.source.endsWith(modelSourceSuffix));
         if (registeredModel) {
           const { name: registeredModelName, version } = registeredModel;
           registeredModelLink = ModelRegistryRoutes.getModelVersionPageRoute(registeredModelName, version);
@@ -85,17 +84,22 @@ class ShowArtifactPage extends Component<ShowArtifactPageProps> {
       } else if (this.props.isDirectory) {
         if (this.props.runTags && getLoggedModelPathsFromTags(this.props.runTags).includes(this.props.path)) {
           return (
-            // getArtifact has a default in the component
-            // @ts-expect-error TS(2741): Property 'getArtifact' is missing
             <ShowArtifactLoggedModelView
               runUuid={this.props.runUuid}
               path={this.props.path}
               artifactRootUri={this.props.artifactRootUri}
               registeredModelLink={registeredModelLink}
-              experimentId={this.props.experimentId}
             />
           );
         }
+      } else if (isMLmodelFile && (this.props.size ?? 0) <= VERY_LARGE_ARTIFACT_SIZE) {
+        return (
+          <ShowArtifactLoggedModelView
+            {...commonArtifactProps}
+            isMLmodelFile
+            registeredModelLink={registeredModelLink}
+          />
+        );
       } else if (this.props.showArtifactLoggedTableView) {
         return <ShowArtifactLoggedTableView {...commonArtifactProps} />;
       } else if (normalizedExtension) {
@@ -106,6 +110,7 @@ class ShowArtifactPage extends Component<ShowArtifactPageProps> {
         } else if (MARKDOWN_EXTENSIONS.has(normalizedExtension.toLowerCase())) {
           return (
             <LazyShowArtifactMarkdownView
+              artifactRootUri={artifactRootUri}
               loggedModelId={loggedModelId}
               isLoggedModelsMode={isLoggedModelsMode}
               path={path}

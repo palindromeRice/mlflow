@@ -3,12 +3,31 @@ import { useState } from 'react';
 import { Alert, Modal, Typography, useDesignSystemTheme } from '@databricks/design-system';
 import { FormattedMessage } from '@databricks/i18n';
 
-import { CodeSnippetRenderMode, type AssessmentError } from '../ModelTrace.types';
+import { useModelTraceExplorerRunJudgesContext } from '../contexts/RunJudgesContext';
+import { CodeSnippetRenderMode, type AssessmentError, type FeedbackAssessment } from '../ModelTrace.types';
 import { ModelTraceExplorerCodeSnippet } from '../ModelTraceExplorerCodeSnippet';
+import { useModelTraceExplorerViewState } from '../ModelTraceExplorerViewStateContext';
+import { useModelTraceExplorerViewState as useV2ModelTraceExplorerViewState } from '../v2/ModelTraceExplorerViewStateContext';
 
-export const FeedbackErrorItem = ({ error }: { error: AssessmentError }) => {
+export const FeedbackErrorItem = ({
+  error,
+  assessment,
+}: {
+  error: AssessmentError;
+  assessment?: FeedbackAssessment;
+}) => {
   const { theme } = useDesignSystemTheme();
   const [isModalVisible, setIsModalVisible] = useState(false);
+  const { formatErrorMessage, renderRerunScorerButton } = useModelTraceExplorerRunJudgesContext();
+  const { rootNode: legacyRootNode } = useModelTraceExplorerViewState();
+  const { rootNode: v2RootNode } = useV2ModelTraceExplorerViewState();
+  // Both drawers render this shared error card.
+  const rootNode = v2RootNode ?? legacyRootNode;
+  const rootSpanId = rootNode ? String(rootNode.key) : undefined;
+
+  // Prefer a feature-provided, user-facing message (e.g. "rewrite without {{ trace }}") over the
+  // raw backend detail. The raw text and stack trace remain available via "View stack trace".
+  const friendlyMessage = error.error_message ? formatErrorMessage?.(error.error_message) : null;
 
   return (
     <div css={{ display: 'flex', flexDirection: 'column', gap: theme.spacing.xs }}>
@@ -19,7 +38,7 @@ export const FeedbackErrorItem = ({ error }: { error: AssessmentError }) => {
         componentId="shared.model-trace-explorer.feedback-error-item"
         description={
           <div css={{ display: 'flex', flexDirection: 'column', gap: theme.spacing.xs, overflowWrap: 'anywhere' }}>
-            <span>{error.error_message}</span>
+            <span>{friendlyMessage ?? error.error_message}</span>
             {error.stack_trace && (
               <Typography.Link
                 componentId="shared.model-trace-explorer.feedback-error-item-stack-trace-link"
@@ -31,6 +50,7 @@ export const FeedbackErrorItem = ({ error }: { error: AssessmentError }) => {
                 />
               </Typography.Link>
             )}
+            {assessment && renderRerunScorerButton?.({ assessment, rootSpanId })}
           </div>
         }
       />

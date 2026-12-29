@@ -1,13 +1,18 @@
+import asyncio
 import re
+import threading
 import time
-from contextlib import asynccontextmanager
+from collections.abc import Callable
+from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
-from typing import Any, AsyncGenerator
-from urllib.parse import urlparse, urlunparse
+from typing import Any, AsyncGenerator, TypeVar
+from urllib.parse import unquote, urlparse, urlunparse
 
 from mlflow.environment_variables import MLFLOW_GATEWAY_ROUTE_TIMEOUT_SECONDS
 from mlflow.gateway.constants import MLFLOW_GATEWAY_AUTH_HEADER
 from mlflow.utils.uri import append_to_uri_path
+
+_T = TypeVar("_T")
 
 # data:<mime>;base64,<payload> — the only image_url form the judge image tool emits.
 _DATA_URL_RE = re.compile(r"^data:(?P<mime>[^;]+);base64,(?P<data>.*)$", re.DOTALL)
@@ -40,6 +45,41 @@ provider_call_duration_ms: ContextVar[float] = ContextVar("provider_call_duratio
 SUPPORTED_ACCEPT_ENCODING = "gzip, deflate, identity"
 
 
+async def run_tracked_call_in_thread(
+    call: Callable[[], _T], *, on_cancel: Callable[[_T | None], None] | None = None
+) -> _T:
+    """Skip queued calls on cancellation, but let running calls finish recording usage."""
+    lock = threading.Lock()
+    started = False
+    cancelled = False
+
+    def run():
+        nonlocal started
+        # The executor may have dequeued this job before cancellation reaches the worker.
+        with lock:
+            if cancelled:
+                raise asyncio.CancelledError
+            started = True
+        return call()
+
+    task = asyncio.create_task(asyncio.to_thread(run))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with lock:
+            cancelled = True
+        result = None
+        if started:
+            # A late worker failure must not replace cancellation or trigger a fallback.
+            with suppress(Exception):
+                result = await task
+        else:
+            task.cancel()
+        if on_cancel is not None:
+            on_cancel(result)
+        raise
+
+
 @asynccontextmanager
 async def _aiohttp_post(
     headers: dict[str, str],
@@ -48,6 +88,7 @@ async def _aiohttp_post(
     payload: dict[str, Any],
     *,
     ssrf_protect: bool = True,
+    server_hostname: str | None = None,
 ):
     import aiohttp
     from fastapi import HTTPException
@@ -57,6 +98,10 @@ async def _aiohttp_post(
         assert_public_upstream_url,
         build_ssrf_guarded_connector,
     )
+
+    if server_hostname and ssrf_protect:
+        # Overriding the TLS host name is for self-calls, never for a user-controlled upstream.
+        raise ValueError("server_hostname can only be set when ssrf_protect is False.")
 
     # Drop any client Accept-Encoding (any casing) so we send only one value; otherwise
     # aiohttp may send both and upstream can respond with Brotli, which is not supported.
@@ -87,9 +132,10 @@ async def _aiohttp_post(
             timeout = aiohttp.ClientTimeout(total=MLFLOW_GATEWAY_ROUTE_TIMEOUT_SECONDS.get())
             # ClientSession.__aenter__ opens no connection; the resolver runs while
             # session.post(...).__aenter__ acquires one, which this try encloses.
+            post_kwargs = {"server_hostname": server_hostname} if server_hostname else {}
             try:
                 async with session.post(
-                    url, json=payload, timeout=timeout, allow_redirects=False
+                    url, json=payload, timeout=timeout, allow_redirects=False, **post_kwargs
                 ) as response:
                     yield response
             except GatewaySSRFProtectionError as e:
@@ -125,6 +171,7 @@ async def send_request(
     payload: dict[str, Any],
     *,
     ssrf_protect: bool = True,
+    server_hostname: str | None = None,
 ):
     """
     Send an HTTP request to a specific URL path with given headers and payload.
@@ -137,6 +184,9 @@ async def send_request(
         ssrf_protect: Whether to apply the gateway's upstream SSRF protection (see
             ``mlflow.gateway.ssrf``). Pass ``False`` only for calls whose target is not
             user-controlled, such as the server calling itself.
+        server_hostname: Host name to verify the TLS certificate against, for an HTTPS call
+            to an address the certificate does not name (such as the server calling its own
+            address). Requires aiohttp>=3.9 and ``ssrf_protect=False``.
 
     Returns:
         The server's response as a JSON object.
@@ -150,13 +200,29 @@ async def send_request(
     start = time.perf_counter()
     try:
         async with _aiohttp_post(
-            headers, base_url, path, payload, ssrf_protect=ssrf_protect
+            headers,
+            base_url,
+            path,
+            payload,
+            ssrf_protect=ssrf_protect,
+            server_hostname=server_hostname,
         ) as response:
             content_type = response.headers.get("Content-Type")
             if content_type and "application/json" in content_type:
-                js = await response.json()
+                try:
+                    js = await response.json()
+                except ValueError:
+                    if response.status < 400:
+                        raise
+                    # A proxy can label an HTML error page or a truncated body as JSON;
+                    # keep the upstream status rather than surfacing the decode error.
+                    js = {"message": await response.text(errors="replace") or response.reason}
             elif content_type and "text/plain" in content_type:
                 js = {"message": await response.text()}
+            elif response.status >= 400:
+                # Keep the upstream status for error bodies in other formats, such as an
+                # HTML error page from a proxy, so clients can still act on 429 or 503.
+                js = {"message": await response.text(errors="replace") or response.reason}
             else:
                 raise HTTPException(
                     status_code=502,
@@ -166,7 +232,10 @@ async def send_request(
             try:
                 response.raise_for_status()
             except aiohttp.ClientResponseError as e:
-                detail = js.get("error", {}).get("message", e.message) if "error" in js else js
+                if isinstance(js, dict) and "error" not in js:
+                    detail = js
+                else:
+                    detail = _error_detail(js) or e.message
                 raise HTTPException(status_code=e.status, detail=detail)
     finally:
         # Record full provider HTTP time for non-streaming, even when raising.
@@ -238,6 +307,38 @@ def proxy_root_url(base_url: str) -> str:
 _STREAMING_CONTENT_TYPES = frozenset({"text/event-stream", "application/x-ndjson"})
 
 
+def _has_dot_segment(path: str) -> bool:
+    # aiohttp builds the request URL with yarl, which percent-decodes the path and resolves
+    # "." and ".." segments, so they would move the request above the base URL's path.
+    # yarl also drops tab, CR and LF characters before parsing, as urllib.parse.urlsplit does.
+    path = re.sub(r"[\t\r\n]", "", path)
+    path_only = re.split(r"[?#]", path, maxsplit=1)[0]
+    # Decode before splitting so encoded slashes (e.g. "..%2F..%2Fx") are treated as separators.
+    return any(segment in (".", "..") for segment in unquote(path_only).split("/"))
+
+
+def validate_proxy_path(path: str) -> None:
+    from fastapi import HTTPException
+
+    if _has_dot_segment(path):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid proxy path {path!r}: '.' and '..' segments are not allowed.",
+        )
+
+
+def decode_proxy_path(path: str) -> str:
+    """Decode a raw proxy path and drop its query and fragment.
+
+    yarl drops tab, CR and LF characters and decodes the path when it builds the request URL, so
+    checks on the raw path miss what they hide (e.g. a dot segment in ".\\t." or "..#x", or the
+    model in "gemini%2D2.5-pro"). The characters are dropped before decoding too, as URL parsing
+    drops them first (e.g. ".%2\\tE" becomes ".%2E" and then "..").
+    """
+    path_only = re.sub(r"[\t\r\n]", "", re.split(r"[?#]", path, maxsplit=1)[0])
+    return re.sub(r"[\t\r\n]", "", unquote(path_only))
+
+
 async def send_proxy_request(
     headers: dict[str, str],
     base_url: str,
@@ -258,6 +359,8 @@ async def send_proxy_request(
     """
     import aiohttp
     from fastapi import HTTPException
+
+    validate_proxy_path(path)
 
     start = time.perf_counter()
     try:
@@ -311,3 +414,18 @@ def rename_payload_keys(payload: dict[str, Any], mapping: dict[str, str]) -> dic
 
     """
     return {mapping.get(k, k): v for k, v in payload.items()}
+
+
+_REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def clamp_reasoning_effort(reasoning_effort: str, supported: tuple[str, ...]) -> str:
+    """
+    Return the lowest level in ``supported`` (ordered from lowest to highest) that is at least
+    ``reasoning_effort``, or the highest supported level if there is none. Unrecognized values are
+    returned unchanged so that the provider can report them.
+    """
+    if reasoning_effort not in _REASONING_EFFORTS:
+        return reasoning_effort
+    candidates = _REASONING_EFFORTS[_REASONING_EFFORTS.index(reasoning_effort) :]
+    return next((level for level in supported if level in candidates), supported[-1])
