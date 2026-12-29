@@ -13,6 +13,13 @@ export type {
   SessionSelectionHandler,
   TraceHrefGetter,
   TraceColumnHeaderAction,
+  TraceSortColumnId,
+  TraceComparisonRow,
+  SessionComparisonRow,
+  TracesComparisonRow,
+  ComparisonCellRenderer,
+  TraceColumnHeaderSummary,
+  TracesTableSkeletonAnimation,
 } from './types';
 
 // Constants
@@ -20,7 +27,9 @@ export {
   TRACE_COLUMN_IDS,
   isTraceColumnId,
   SORTABLE_TRACE_COLUMNS,
+  getSortableTraceColumns,
   isSortableTraceColumn,
+  isComparisonSortableTraceColumn,
   DEFAULT_SORT_COLUMN,
   DEFAULT_SORT_DIR,
   PAGE_SIZE_OPTIONS,
@@ -33,8 +42,13 @@ export {
 export { STANDARD_COLUMNS, getVisibleColumnDefs, getTableMeta, openLabel, type TracesTableMeta } from './columns';
 
 // Presentational components
-export { TracesTable, type TracesTableProps } from './TracesTable';
-export { TracesTableToolbar, type TracesTableToolbarProps } from './TracesTableToolbar';
+export { GROUPED_LEADING_COLUMNS, TracesTable, type TracesTableProps } from './TracesTable';
+export {
+  TracesTableToolbar,
+  useTracesTableSearchDraftValue,
+  type TracesTableSearchDraft,
+  type TracesTableToolbarProps,
+} from './TracesTableToolbar';
 export { ToolbarCollapsibleLabel, TRACES_TOOLBAR_COLLAPSE_QUERY } from './TracesToolbarResponsive';
 export { TracesPaginationBar, type TracesPaginationBarProps } from './TracesPaginationBar';
 export {
@@ -49,7 +63,7 @@ export {
   type ReorderableTraceColumnListProps,
   type ReorderableTraceColumnOption,
 } from './ReorderableTraceColumnList';
-export { TraceFilterButton, type TraceFilterButtonProps } from './TraceFilterButton';
+export { TraceFilterButton, type TraceFilterButtonHandle, type TraceFilterButtonProps } from './TraceFilterButton';
 export { TracesTableView, type TracesTableViewProps, type TracesTableViewState } from './TracesTableView';
 
 // State components
@@ -100,7 +114,8 @@ export {
 } from './filterModel';
 
 // Helpers
-export { formatTraceDuration } from './formatTraceDuration';
+export { buildSessionTree, type SessionTreeNode } from './sessionTree';
+export { formatTraceDuration, formatTraceDurationMs, parseTraceDurationToMs } from './formatTraceDuration';
 export { getTextColumnMaxSize } from './getColumnMaxSizes';
 
 // Hooks (presentational state)
@@ -121,6 +136,7 @@ export {
 export {
   useTracesPageQuery,
   buildSearchTracesPagePayload,
+  fetchTracesPage,
   type UseTracesPageQueryParams,
   type TracesPageQueryResult,
   type TracesQueryIdentity,

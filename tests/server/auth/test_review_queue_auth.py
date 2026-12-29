@@ -51,6 +51,22 @@ def _setup(
         lambda p: {"queue_id": "q1", "schema_id": "s1", "experiment_id": "123", "name": "Q"}[p],
     )
     monkeypatch.setattr(auth, "_get_experiment_permission", lambda _exp, _user: perm)
+    # A queue's permission now comes from the review_queue tier (its own grant, else the
+    # experiment's) rather than straight from the experiment. These tests pin how the
+    # validators COMBINE that permission with queue state, so the tier resolution itself is
+    # stubbed here; the tier's own precedence is covered in test_requirement_model.
+    monkeypatch.setattr(auth, "_review_queue_permission", lambda _queue, _user: perm)
+    # filter_list_review_queues has no queue object to key on, so it resolves the tier by
+    # experiment id. Stubbed to the same permission for the same reason as above.
+    monkeypatch.setattr(
+        auth, "_review_queue_permission_in_experiment", lambda _experiment_id, _user: perm
+    )
+    # Create is gated on the experiment with a veto on the review_queue type; stubbed to the
+    # experiment's verdict so these tests keep pinning the shadow-check interaction rather
+    # than the gate.
+    monkeypatch.setattr(
+        auth, "_authorize_create_in_experiment", lambda _exp, _type: perm.can_update
+    )
     monkeypatch.setattr(auth, "_get_tracking_store", lambda: store)
     # The owner-reassignment gate parses the live request body; stub it so the
     # real `_update_review_queue_reassigns_owner` detection runs against it.
@@ -422,6 +438,26 @@ def test_delete_owner_can_delete_own_custom_but_not_user(monkeypatch):
 def test_read_label_schema_requires_read(monkeypatch, permission, expected):
     _setup(monkeypatch, permission=permission)
     assert auth.validate_can_read_label_schema() is expected
+
+
+@pytest.mark.parametrize(
+    ("permission", "owner", "allowed"),
+    [
+        ("MANAGE", "bob", True),
+        ("EDIT", "alice", True),
+        ("EDIT", "bob", False),
+        ("READ", "alice", False),
+    ],
+)
+def test_set_item_assignees_requires_owner_or_manage(monkeypatch, permission, owner, allowed):
+    _setup(monkeypatch, permission=permission, queue_users=["alice"], created_by=owner)
+    for path in (
+        auth.SET_REVIEW_QUEUE_ITEM_ASSIGNEES,
+        auth.AJAX_SET_REVIEW_QUEUE_ITEM_ASSIGNEES,
+        auth.AUTO_ASSIGN_REVIEW_QUEUE_ITEMS,
+        auth.AJAX_AUTO_ASSIGN_REVIEW_QUEUE_ITEMS,
+    ):
+        assert auth.BEFORE_REQUEST_VALIDATORS[path, "POST"]() is allowed
 
 
 def test_review_queue_item_requires_edit_and_membership(monkeypatch):

@@ -11,18 +11,19 @@ from abc import ABCMeta, abstractmethod
 from base64 import urlsafe_b64encode
 from collections.abc import Callable
 from functools import partial
-from typing import TYPE_CHECKING, Any, NoReturn, Optional, TypeVar, cast
+from typing import TYPE_CHECKING, Any, NoReturn, Optional, Self, TypeVar, cast
 from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, ValidationError
-from typing_extensions import Self
 
 from mlflow.entities import LifecycleStage, ScorerVersion
 from mlflow.exceptions import MlflowException, RestException
 from mlflow.genai.scorers.base import (
     SCORER_BACKEND_DATABRICKS,
     SCORER_BACKEND_TRACKING,
+    SCORER_CANONICAL_RESOURCE_TYPE_DATABRICKS,
     Scorer,
+    ScorerCanonicalResourceType,
     ScorerSamplingConfig,
 )
 from mlflow.protos.databricks_pb2 import (
@@ -37,7 +38,7 @@ from mlflow.tracking.fluent import _get_experiment_id
 from mlflow.utils.databricks_utils import get_databricks_host_creds
 from mlflow.utils.plugins import get_entry_points
 from mlflow.utils.rest_utils import http_request, verify_rest_response
-from mlflow.utils.uri import get_uri_scheme
+from mlflow.utils.uri import get_uri_scheme, redact_uri_credentials
 
 if TYPE_CHECKING:
     from mlflow.genai.scorers.online.entities import OnlineScoringConfig
@@ -148,7 +149,8 @@ class UnsupportedScorerStoreURIException(MlflowException):
     def __init__(self, unsupported_uri, supported_uri_schemes):
         message = (
             f"Scorer registration functionality is unavailable; got unsupported URI"
-            f" '{unsupported_uri}' for scorer data storage. Supported URI schemes are:"
+            f" '{redact_uri_credentials(unsupported_uri)}' for scorer data storage. "
+            "Supported URI schemes are:"
             f" {supported_uri_schemes}."
         )
         super().__init__(message)
@@ -335,14 +337,19 @@ class MlflowTrackingStore(AbstractScorerStore):
             scorer_version: The registered scorer version entity.
             online_config: Optional OnlineScoringConfig from the tracking store.
         """
-        scorer._registered_backend = SCORER_BACKEND_TRACKING
-        scorer._experiment_id = scorer_version.experiment_id
-        scorer._scorer_version = scorer_version.scorer_version
+        sampling_config = None
         if online_config is not None:
-            scorer._sampling_config = ScorerSamplingConfig(
+            sampling_config = ScorerSamplingConfig(
                 sample_rate=online_config.sample_rate,
                 filter_string=online_config.filter_string,
             )
+        scorer._set_registration_metadata(
+            backend=SCORER_BACKEND_TRACKING,
+            experiment_id=scorer_version.experiment_id,
+            sampling_config=sampling_config,
+            scorer_version=scorer_version.scorer_version,
+            scorer_id=scorer_version.scorer_id,
+        )
 
     def list_scorers(self, experiment_id) -> list["Scorer"]:
         from mlflow.genai.scorers import Scorer
@@ -407,13 +414,31 @@ class MlflowTrackingStore(AbstractScorerStore):
         experiment_id = experiment_id or _get_experiment_id()
         return self._tracking_store.delete_scorer(experiment_id, name, version)
 
+    def _get_stored_online_config(
+        self, scorer: Scorer, experiment_id: str
+    ) -> Optional["OnlineScoringConfig"]:
+        # Read the stored config, since `scorer` may have been loaded before a later change.
+        # Avoid `self.get_scorer`, because a scorer must be possible to stop even if:
+        # - it can't be deserialized, as for some judges whose gateway endpoint was deleted.
+        # - the user can edit the experiment but not read the scorer. Reading the config by the
+        #   scorer's known ID needs no scorer permission.
+        if scorer._scorer_id and scorer._experiment_id == experiment_id:
+            if configs := self._tracking_store.get_online_scoring_configs([scorer._scorer_id]):
+                return configs[0]
+
+        # The ID is unknown, the scorer was re-registered under a new ID, or it was never started
+        scorer_id = self._tracking_store.get_scorer(experiment_id, scorer.name).scorer_id
+        configs = self._tracking_store.get_online_scoring_configs([scorer_id])
+        return configs[0] if configs else None
+
     def upsert_online_scoring_config(
         self,
         *,
         scorer: Scorer,
         experiment_id: str,
-        sample_rate: float,
+        sample_rate: float | None,
         filter_string: str | None = None,
+        keep_unset: bool = False,
     ) -> Scorer:
         """
         Create or update the online scoring configuration for a registered scorer.
@@ -423,6 +448,8 @@ class MlflowTrackingStore(AbstractScorerStore):
             experiment_id: The ID of the MLflow experiment containing the scorer.
             sample_rate: The sampling rate (0.0 to 1.0).
             filter_string: Optional filter string.
+            keep_unset: If True, keep the current value of ``sample_rate`` or ``filter_string``
+                when it is None. If False, the given values replace the whole configuration.
 
         Returns:
             A copy of the scorer with updated sampling configuration.
@@ -437,6 +464,14 @@ class MlflowTrackingStore(AbstractScorerStore):
                 "or use get_scorer() to load a registered scorer."
             )
 
+        if keep_unset and (sample_rate is None or filter_string is None):
+            current = self._get_stored_online_config(scorer, experiment_id)
+            if sample_rate is None:
+                # A scorer that was never started has no stored config, so it stays stopped
+                sample_rate = current.sample_rate if current else 0.0
+            if filter_string is None:
+                filter_string = current.filter_string if current else None
+
         self._tracking_store.upsert_online_scoring_config(
             experiment_id=experiment_id,
             scorer_name=scorer.name,
@@ -450,8 +485,8 @@ class MlflowTrackingStore(AbstractScorerStore):
 class DatabricksStore(AbstractScorerStore):
     """
     Databricks store that provides scorer functionality through the Databricks API.
-    This store delegates current scorer operations to the Databricks agents API and uses the
-    managed-evals API for versioned operations.
+    This store uses the managed-evals API for scorer operations, and delegates deleting all
+    versions of a scorer to the Databricks agents API.
     """
 
     # TODO: Extract managed-evals request and pagination handling into a shared
@@ -516,6 +551,39 @@ class DatabricksStore(AbstractScorerStore):
     @staticmethod
     def _scorer_resource_key(name: str) -> str:
         return urlsafe_b64encode(name.encode("utf-8")).decode("ascii").rstrip("=")
+
+    @classmethod
+    def _scorer_version_resource_name(cls, experiment_id: str, name: str, version: int) -> str:
+        version = cls._validate_version(version)
+        return (
+            f"experiments/{experiment_id}/scorers/{cls._scorer_resource_key(name)}"
+            f"/versions/{version}"
+        )
+
+    @staticmethod
+    def _scheduled_scorer_version(config: Any) -> int | None:
+        scorer_version = getattr(config, _SCORER_VERSION_ATTRIBUTE, None)
+        if isinstance(scorer_version, bool) or not isinstance(scorer_version, int):
+            return None
+        return scorer_version
+
+    def _canonical_resource_name(
+        self,
+        experiment_id: str,
+        config: Any,
+    ) -> str | None:
+        scorer_version = self._scheduled_scorer_version(config)
+        if scorer_version is None:
+            return None
+        return self._scorer_version_resource_name(experiment_id, config.name, scorer_version)
+
+    def _canonical_resource_name_type(
+        self,
+        config: Any,
+    ) -> ScorerCanonicalResourceType | None:
+        if self._scheduled_scorer_version(config) is None:
+            return None
+        return SCORER_CANONICAL_RESOURCE_TYPE_DATABRICKS
 
     def _scheduled_scorers_endpoint(self, experiment_id: str) -> str:
         return (
@@ -690,28 +758,22 @@ class DatabricksStore(AbstractScorerStore):
         configs[index] = _DatabricksScheduledScorerConfig.model_validate(registered_payload)
         return configs
 
-    # Private functions for internal use by Scorer methods
-    @staticmethod
-    def list_scheduled_scorers(experiment_id):
-        try:
-            from databricks.agents.scorers import list_scheduled_scorers
-        except ImportError as e:
-            raise ImportError(_ERROR_MSG) from e
-
-        return list_scheduled_scorers(experiment_id=experiment_id)
-
-    @staticmethod
-    def get_scheduled_scorer(name, experiment_id):
-        try:
-            from databricks.agents.scorers import get_scheduled_scorer
-        except ImportError as e:
-            raise ImportError(_ERROR_MSG) from e
-
-        return get_scheduled_scorer(
-            scheduled_scorer_name=name,
+    def _scorer_from_current_config(
+        self, experiment_id: str, config: _DatabricksScheduledScorerConfig
+    ) -> Scorer:
+        return Scorer.model_validate_json(config.serialized_scorer)._set_registration_metadata(
+            backend=SCORER_BACKEND_DATABRICKS,
             experiment_id=experiment_id,
+            sampling_config=ScorerSamplingConfig(
+                sample_rate=config.sample_rate,
+                filter_string=config.filter_string,
+            ),
+            scorer_version=self._scheduled_scorer_version(config),
+            canonical_resource_name=self._canonical_resource_name(experiment_id, config),
+            canonical_resource_name_type=self._canonical_resource_name_type(config),
         )
 
+    # Private functions for internal use by Scorer methods
     @staticmethod
     def delete_scheduled_scorer(experiment_id, name):
         try:
@@ -751,17 +813,7 @@ class DatabricksStore(AbstractScorerStore):
 
         for config in self._patch_current_scorer_configs(experiment_id, configs):
             if config.name == name:
-                return Scorer.model_validate_json(
-                    config.serialized_scorer
-                )._set_registration_metadata(
-                    backend=SCORER_BACKEND_DATABRICKS,
-                    experiment_id=experiment_id,
-                    sampling_config=ScorerSamplingConfig(
-                        sample_rate=config.sample_rate,
-                        filter_string=config.filter_string,
-                    ),
-                    scorer_version=config.scorer_version,
-                )
+                return self._scorer_from_current_config(experiment_id, config)
         raise MlflowException(f"Updated scheduled scorer response did not include '{name}'.")
 
     def register_scorer(self, experiment_id: str | None, scorer: Scorer) -> int | None:
@@ -787,29 +839,17 @@ class DatabricksStore(AbstractScorerStore):
                 sample_rate=response_config.sample_rate,
                 filter_string=response_config.filter_string,
             ),
-            scorer_version=response_config.scorer_version,
+            scorer_version=self._scheduled_scorer_version(response_config),
+            canonical_resource_name=self._canonical_resource_name(experiment_id, response_config),
+            canonical_resource_name_type=self._canonical_resource_name_type(response_config),
         )
         return response_config.scorer_version
 
     def list_scorers(self, experiment_id) -> list["Scorer"]:
         experiment_id = self._resolve_experiment_id(experiment_id)
-        # Get scheduled scorers from the server
-        scheduled_scorers = self.list_scheduled_scorers(experiment_id)
+        configs = self._list_current_scorer_configs(experiment_id)
         self._validate_experiment_is_active(experiment_id)
-
-        # Convert to Scorer instances with registration info
-        return [
-            scheduled_scorer.scorer._set_registration_metadata(
-                backend=SCORER_BACKEND_DATABRICKS,
-                experiment_id=experiment_id,
-                sampling_config=ScorerSamplingConfig(
-                    sample_rate=scheduled_scorer.sample_rate,
-                    filter_string=scheduled_scorer.filter_string,
-                ),
-                scorer_version=getattr(scheduled_scorer, _SCORER_VERSION_ATTRIBUTE, None),
-            )
-            for scheduled_scorer in scheduled_scorers
-        ]
+        return [self._scorer_from_current_config(experiment_id, config) for config in configs]
 
     def get_scorer(self, experiment_id, name, version=None) -> "Scorer":
         if version is not None:
@@ -837,26 +877,15 @@ class DatabricksStore(AbstractScorerStore):
                     filter_string=current_config.filter_string,
                 ),
                 scorer_version=version_config.scorer_version,
+                # The scorer-version endpoint returns the canonical Databricks resource
+                # name; keep it verbatim rather than reconstructing it from request inputs.
+                canonical_resource_name=version_config.name,
+                canonical_resource_name_type=SCORER_CANONICAL_RESOURCE_TYPE_DATABRICKS,
             )
 
-        # Get the scheduled scorer from the server
         experiment_id = self._resolve_experiment_id(experiment_id)
-        try:
-            scheduled_scorer = self.get_scheduled_scorer(name, experiment_id)
-        except ValueError as e:
-            if "No registered scorer found with name" not in str(e):
-                raise
-            raise self._scorer_not_found(experiment_id, name) from e
-
-        # Extract the scorer and set registration fields
-        return scheduled_scorer.scorer._set_registration_metadata(
-            backend=SCORER_BACKEND_DATABRICKS,
-            experiment_id=experiment_id,
-            sampling_config=ScorerSamplingConfig(
-                sample_rate=scheduled_scorer.sample_rate,
-                filter_string=scheduled_scorer.filter_string,
-            ),
-            scorer_version=getattr(scheduled_scorer, _SCORER_VERSION_ATTRIBUTE, None),
+        return self._scorer_from_current_config(
+            experiment_id, self._find_current_scorer_config(experiment_id, name)
         )
 
     def list_scorer_versions(self, experiment_id, name) -> list[tuple["Scorer", int]]:
@@ -880,6 +909,10 @@ class DatabricksStore(AbstractScorerStore):
                         filter_string=current_config.filter_string,
                     ),
                     scorer_version=config.scorer_version,
+                    # The scorer-version list endpoint returns the canonical Databricks resource
+                    # name; keep it verbatim rather than reconstructing it from request inputs.
+                    canonical_resource_name=config.name,
+                    canonical_resource_name_type=SCORER_CANONICAL_RESOURCE_TYPE_DATABRICKS,
                 ),
                 config.scorer_version,
             )

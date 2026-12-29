@@ -80,12 +80,18 @@
       "mode": "completion",
       "context_window": {
         "max_input": 8192,
-        "max_output": 4097,
-        "max_tokens": 4097
+        "max_output": 4097
       },
       "pricing": {
         "input_per_million_tokens": 1.5,
-        "output_per_million_tokens": 2.0
+        "output_per_million_tokens": 2.0,
+        "service_tiers": {
+          "batch": {
+            "input_per_million_tokens": 0.75,
+            "output_per_million_tokens": 1.0,
+            "cache_read_per_million_tokens": 0.0
+          }
+        }
       },
       "capabilities": {
         "function_calling": false,
@@ -94,7 +100,7 @@
         "prompt_caching": false,
         "response_schema": false
       },
-      "last_updated_at": "2026-04-24"
+      "last_updated_at": "2026-12-23"
     }
   }
 }

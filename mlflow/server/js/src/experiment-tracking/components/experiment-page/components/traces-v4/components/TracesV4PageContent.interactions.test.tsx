@@ -7,6 +7,7 @@ import { TRACE_DENSITY_STORAGE_KEY_PREFIX } from '../utils/constants';
 import { DENSITY_STORAGE_VERSION } from '../hooks/useTracesV4Density';
 import { setLocalStorageItem } from '@databricks/web-shared/hooks';
 import { slowlyTypeEachKey } from '@databricks/web-shared/test-utils/slowlyTypeEachKey';
+import { shouldEnableNewEvalRunsUi } from '@mlflow/mlflow/src/common/utils/FeatureUtils';
 import {
   renderPage,
   findTraceRow,
@@ -23,6 +24,18 @@ import {
   SEARCH_ENDPOINT,
   type SearchCall,
 } from '../test-utils/tracesV4PageContentTestBed';
+
+// These tests cover the Traces tab with the new eval runs UI off; the unified search has its own tests in TracesV4PageContent.unifiedSearch.test.tsx.
+jest.mock('@mlflow/mlflow/src/common/utils/FeatureUtils', () => ({
+  ...jest.requireActual<typeof import('@mlflow/mlflow/src/common/utils/FeatureUtils')>(
+    '@mlflow/mlflow/src/common/utils/FeatureUtils',
+  ),
+  shouldEnableNewEvalRunsUi: jest.fn(() => false),
+  // Detection is enabled here so the toolbar renders its button. The real flag also requires the
+  // Issues tab, which is where a detection run's findings are read, and mocking that export would
+  // not reach the call inside FeatureUtils itself.
+  shouldEnableIssueDetection: jest.fn(() => true),
+}));
 
 // The saved-views hook (mounted via the toolbar's Views button) reads experiment tags through the
 // Apollo experiment query. These page tests exercise the table/filter/pagination flows, not saved
@@ -287,58 +300,56 @@ describe('TracesV4PageContent (interactions)', () => {
     }, 20000); // heavy full-page userEvent render — bump off the flaky 5s default under parallel jsdom load
   });
 
-  describe('trace actions ("Use for evaluation" group)', () => {
-    // Opens the Actions dropdown after selecting the first trace, returning the menu for scoping.
-    const openActionsMenuForFirstTrace = async (user: ReturnType<typeof userEvent.setup>) => {
+  describe('floating trace selection actions', () => {
+    const selectFirstTrace = async (user: ReturnType<typeof userEvent.setup>) => {
       await findTraceRow('tr-000');
       await user.click(screen.getByRole('checkbox', { name: 'Select trace tr-000' }));
-      await user.click(await screen.findByRole('button', { name: 'Actions for selected traces' }));
-      return screen.findByRole('menu');
+      return screen.findByRole('toolbar', { name: 'Bulk actions' });
     };
 
-    test('always offers "Run scorers" and "Add to evaluation dataset" for a selection', async () => {
+    test('always offers "Run scorers" and "Add to evaluation datasets" for a selection', async () => {
       const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
       renderPage();
-      const menu = await openActionsMenuForFirstTrace(user);
+      const bar = await selectFirstTrace(user);
 
       // These two are always available (no extra feature gate) — the core evaluation actions.
-      expect(within(menu).getByRole('menuitem', { name: 'Run scorers' })).toBeInTheDocument();
-      expect(within(menu).getByRole('menuitem', { name: 'Add to evaluation dataset' })).toBeInTheDocument();
+      expect(within(bar).getByRole('button', { name: 'Run scorers' })).toBeInTheDocument();
+      expect(within(bar).getByRole('button', { name: 'Add to evaluation datasets' })).toBeInTheDocument();
       // Delete remains, below the evaluation group. In OSS traces have no UC gate, so it's enabled.
-      const deleteItem = within(menu).getByRole('menuitem', { name: /Delete/ });
+      const deleteItem = within(bar).getByRole('button', { name: /Delete/ });
       expect(deleteItem).toBeInTheDocument();
-      expect(deleteItem).not.toHaveAttribute('aria-disabled', 'true');
+      expect(deleteItem).toBeEnabled();
     }, 20000);
 
     test('offers "Flag for review" — review queues ship in OSS, matching v3', async () => {
       const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
       renderPage();
-      const menu = await openActionsMenuForFirstTrace(user);
+      const bar = await selectFirstTrace(user);
 
       // v3 (TracesV3Logs) wires AddToReviewQueueDropdown with addToReviewQueue: true in OSS, and OSS
       // ships a full review-queue page/route, so "Flag for review" must be offered in v4 too.
-      expect(within(menu).getByRole('menuitem', { name: 'Flag for review' })).toBeInTheDocument();
+      expect(within(bar).getByRole('button', { name: 'Flag for review' })).toBeInTheDocument();
     }, 20000);
 
     test('offers "Compare" and "Edit tags", gated on the selection size (v3 parity)', async () => {
       const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
       renderPage();
-      const menu = await openActionsMenuForFirstTrace(user);
+      const bar = await selectFirstTrace(user);
 
       // With one trace selected: Edit tags is actionable, Compare needs 2–3 (both present, matching v3).
-      const editTags = within(menu).getByRole('menuitem', { name: 'Edit tags' });
-      expect(editTags).not.toHaveAttribute('aria-disabled', 'true');
-      const compare = within(menu).getByRole('menuitem', { name: 'Compare' });
-      expect(compare).toHaveAttribute('aria-disabled', 'true');
+      const editTags = within(bar).getByRole('button', { name: 'Edit tags' });
+      expect(editTags).toBeEnabled();
+      const compare = within(bar).getByRole('button', { name: 'Compare' });
+      expect(compare).toBeDisabled();
     }, 20000);
 
     test('opening "Run scorers" launches the scorer-selection modal for the selected trace', async () => {
       const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
       renderPage();
-      const menu = await openActionsMenuForFirstTrace(user);
-      await user.click(within(menu).getByRole('menuitem', { name: 'Run scorers' }));
+      const bar = await selectFirstTrace(user);
+      await user.click(within(bar).getByRole('button', { name: 'Run scorers' }));
 
-      // The shared run-judges modal opens scoped to the single selected trace. (The menu item reads
+      // The shared run-judges modal opens scoped to the single selected trace. (The button reads
       // "Run scorers"; the modal title uses the underlying "judge" terminology.)
       expect(await screen.findByRole('dialog', { name: /Run judge on trace/ })).toBeInTheDocument();
     }, 30000); // heavy full-page userEvent render + modal — bump off the flaky default under parallel jsdom load
@@ -366,10 +377,9 @@ describe('TracesV4PageContent (interactions)', () => {
       // Select a trace on page 2 — now the cross-page selection is {p1-000, p2-000}.
       await user.click(screen.getByRole('checkbox', { name: 'Select trace p2-000' }));
 
-      const actionsButton = await screen.findByRole('button', { name: 'Actions for selected traces' });
-      expect(actionsButton).toHaveTextContent('Actions (2)');
-      await user.click(actionsButton);
-      await user.click(within(await screen.findByRole('menu')).getByRole('menuitem', { name: 'Run scorers' }));
+      const bar = await screen.findByRole('toolbar', { name: 'Bulk actions' });
+      expect(within(bar).getByRole('status')).toHaveTextContent('2 selected');
+      await user.click(within(bar).getByRole('button', { name: 'Run scorers' }));
 
       // The scorer modal launches for the full 2-trace cross-page selection, not the page-2 subset.
       expect(await screen.findByRole('dialog', { name: /Run judge on 2 traces/ })).toBeInTheDocument();
@@ -379,7 +389,7 @@ describe('TracesV4PageContent (interactions)', () => {
   describe('trace drawer navigation', () => {
     // The drawer binds ArrowLeft/ArrowRight at the window level; driving it via the keyboard is the
     // user-faithful way to exercise nav (the header's chevron buttons are icon-only, no a11y name).
-    test('adds the drawer trace to a review queue and closes the drawer', async () => {
+    test('adds the drawer trace to a review queue without closing the drawer', async () => {
       const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
       let addItemsRequest: unknown;
       server.use(
@@ -426,11 +436,15 @@ describe('TracesV4PageContent (interactions)', () => {
       await user.click(await findTraceRow('tr-000'));
 
       const drawer = await screen.findByRole('dialog');
-      await user.click(within(drawer).getByRole('button', { name: 'Flag for review' }));
-      await user.click(await screen.findByRole('checkbox', { name: 'Relevance' }));
+      await user.click(await within(drawer).findByRole('button', { name: 'Flag for review' }));
+      // Wait for single-trace membership loading to finish and enable the checkbox before clicking.
+      const relevanceCheckbox = await screen.findByRole('checkbox', { name: 'Relevance' });
+      await waitFor(() => expect(relevanceCheckbox).toBeEnabled(), { timeout: 10000 });
+      await user.click(relevanceCheckbox);
       await waitFor(() => expect(addItemsRequest).toEqual({ queue_id: 'rq-relevance', item_ids: ['tr-000'] }));
-      await waitFor(() => expect(drawer).not.toBeInTheDocument());
-    }, 40000); // heavy full-page render + mutation + drawer close animation under parallel jsdom load
+      expect(await screen.findByText('Added 1 trace to review.')).toBeInTheDocument();
+      expect(drawer).toBeInTheDocument();
+    }, 40000); // heavy full-page render + mutation under parallel jsdom load
 
     test('ArrowRight advances to the next row, writing its V4 long id to the URL', async () => {
       const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
@@ -470,7 +484,26 @@ describe('TracesV4PageContent (interactions)', () => {
   describe('toolbar order', () => {
     // Assert the always-present V4 control ordering. Views pins far left (before the date selector);
     // column/sort/row-height controls consolidate into the Display popover; Refresh then Detect Issues
-    // pin far right (Detect Issues renders whenever issue detection is enabled, true in OSS).
+    // pin far right (Detect Issues renders when issue detection is enabled, which needs the gateway
+    // feature and the Issues tab -- both mocked on above).
+    test('puts the Traces/Sessions switch right after Views with the new eval runs UI', async () => {
+      jest.mocked(shouldEnableNewEvalRunsUi).mockReturnValue(true);
+      try {
+        renderPage();
+        await findTraceRow('tr-000');
+        const views = screen.getByTestId('trace-v4-saved-views-trigger');
+        const traces = screen.getByRole('radio', { name: 'Traces' });
+        const date = screen.getByTestId('time-range-select-dropdown');
+        expect(traces).toBeChecked();
+        expect(screen.getByRole('radio', { name: 'Sessions' })).not.toBeChecked();
+        expect(screen.queryByRole('button', { name: 'Group traces by session' })).not.toBeInTheDocument();
+        expect(views.compareDocumentPosition(traces) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+        expect(traces.compareDocumentPosition(date) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      } finally {
+        jest.mocked(shouldEnableNewEvalRunsUi).mockReturnValue(false);
+      }
+    }, 20000);
+
     test('renders Views → Date → Search → Filter → Display → Refresh → Detect Issues', async () => {
       renderPage();
       await findTraceRow('tr-000');
@@ -499,18 +532,24 @@ describe('TracesV4PageContent (interactions)', () => {
     // IssueDetectionModal, which fires gateway endpoint + API-key queries this suite's MSW doesn't
     // stub (it hangs). The button→modal wiring mirrors v3's; presence/order is covered above.
 
-    // TODO(traces-v4): The Actions button only renders on selection, which is jsdom-blocked here (portalled DuBois checkbox).
-    test.skip('places the selection Actions button between Display and Refresh', async () => {
-      const user = userEvent.setup();
+    test('clears selected traces from the floating bar using the clear button and Escape', async () => {
+      const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
       renderPage();
       await findTraceRow('tr-000');
-      await user.click(screen.getByRole('checkbox', { name: 'Select trace tr-000' }));
+      const checkbox = screen.getByRole('checkbox', { name: 'Select trace tr-000' });
+      expect(screen.queryByRole('toolbar', { name: 'Bulk actions' })).not.toBeInTheDocument();
 
-      const display = screen.getByRole('button', { name: 'Display' });
-      const actions = await screen.findByRole('button', { name: 'Actions for selected traces' });
-      const refresh = screen.getByRole('button', { name: 'now' });
-      expect(display.compareDocumentPosition(actions) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-      expect(actions.compareDocumentPosition(refresh) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      await user.click(checkbox);
+      const bar = await screen.findByRole('toolbar', { name: 'Bulk actions' });
+      await user.click(within(bar).getByRole('button', { name: 'Clear selection' }));
+      expect(checkbox).not.toBeChecked();
+      expect(screen.queryByRole('toolbar', { name: 'Bulk actions' })).not.toBeInTheDocument();
+
+      await user.click(checkbox);
+      screen.getByRole('button', { name: 'Clear selection' }).focus();
+      await user.keyboard('{Escape}');
+      expect(checkbox).not.toBeChecked();
+      expect(screen.queryByRole('toolbar', { name: 'Bulk actions' })).not.toBeInTheDocument();
     }, 20000);
   });
 
