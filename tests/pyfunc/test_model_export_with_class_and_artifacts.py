@@ -1765,7 +1765,7 @@ def test_streamable_model_save_load(iris_data, tmp_path):
     assert list(stream_result) == ["test1", "test2"]
 
 
-def test_streamable_model_save_load(tmp_path):
+def test_streamable_model_save_load_from_code(tmp_path):
     pyfunc_model_path = os.path.join(tmp_path, "pyfunc_model")
 
     mlflow.pyfunc.save_model(
@@ -2224,6 +2224,28 @@ def test_pyfunc_as_code_log_and_load_with_path():
     assert loaded_model.predict(model_input) == expected_output
 
 
+@pytest.mark.parametrize(
+    "saved_model_code_path",
+    [
+        r"C:\Users\user\project\python_model.py",
+        "/home/user/project/python_model.py",
+    ],
+)
+def test_pyfunc_as_code_load_with_model_code_path_saved_on_another_os(
+    tmp_path, saved_model_code_path
+):
+    model_path = tmp_path / "model"
+    mlflow.pyfunc.save_model(model_path, python_model="tests/pyfunc/sample_code/python_model.py")
+    mlmodel_path = model_path / "MLmodel"
+    model = Model.load(mlmodel_path)
+    model.flavors["python_function"]["model_code_path"] = saved_model_code_path
+    model.save(mlmodel_path)
+
+    loaded_model = mlflow.pyfunc.load_model(model_path)
+    model_input = "asdf"
+    assert loaded_model.predict(model_input) == f"This was the input: {model_input}"
+
+
 def test_pyfunc_as_code_with_config(tmp_path):
     temp_file = tmp_path / "config.yml"
     temp_file.write_text("timeout: 400")
@@ -2466,11 +2488,13 @@ def test_predict_as_code_with_config():
     assert loaded_model.predict([model_input]) == expected_output
 
 
-def test_model_as_code_pycache_cleaned_up():
+@pytest.mark.parametrize("input_example", [None, ["string"]])
+def test_model_as_code_pycache_cleaned_up(input_example):
     with mlflow.start_run():
         model_info = mlflow.pyfunc.log_model(
             name="model",
             python_model="tests/pyfunc/sample_code/python_model.py",
+            input_example=input_example,
         )
 
     path = _download_artifact_from_uri(model_info.model_uri)
@@ -2833,7 +2857,6 @@ class ExampleModel(mlflow.pyfunc.PythonModel):
 
 def test_lock_model_requirements(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setenv("MLFLOW_LOCK_MODEL_DEPENDENCIES", "true")
-    monkeypatch.setenv("MLFLOW_TESTING", "false")
 
     model_info = mlflow.pyfunc.log_model(name="model", python_model=ExampleModel())
     pyfunc_model_path = _download_artifact_from_uri(model_info.model_uri, output_path=tmp_path)
@@ -2876,7 +2899,6 @@ def test_lock_model_requirements(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 
 def test_lock_model_requirements_pip_requirements(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setenv("MLFLOW_LOCK_MODEL_DEPENDENCIES", "true")
-    monkeypatch.setenv("MLFLOW_TESTING", "false")
     model_info = mlflow.pyfunc.log_model(
         name="model",
         python_model=ExampleModel(),
@@ -2898,7 +2920,6 @@ def test_lock_model_requirements_extra_pip_requirements(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
     monkeypatch.setenv("MLFLOW_LOCK_MODEL_DEPENDENCIES", "true")
-    monkeypatch.setenv("MLFLOW_TESTING", "false")
     model_info = mlflow.pyfunc.log_model(
         name="model",
         python_model=ExampleModel(),
@@ -2917,7 +2938,6 @@ def test_lock_model_requirements_constraints(monkeypatch: pytest.MonkeyPatch, tm
     constraints_file = tmp_path / "constraints.txt"
     constraints_file.write_text("openai==1.82.0")
     monkeypatch.setenv("MLFLOW_LOCK_MODEL_DEPENDENCIES", "true")
-    monkeypatch.setenv("MLFLOW_TESTING", "false")
     model_info = mlflow.pyfunc.log_model(
         name="model",
         python_model=ExampleModel(),

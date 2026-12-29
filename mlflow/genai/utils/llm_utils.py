@@ -12,7 +12,9 @@ import requests
 
 import mlflow
 from mlflow.gateway.config import EndpointType
+from mlflow.gateway.constants import GatewayCaller
 from mlflow.genai.judges.adapters.litellm_adapter import _is_litellm_available
+from mlflow.genai.utils.gateway_utils import gateway_caller as gateway_caller_context
 from mlflow.genai.utils.message_utils import pydantic_to_response_format
 from mlflow.metrics.genai.model_utils import _get_provider_instance, _parse_model_uri, _send_request
 from mlflow.tracing.provider import trace_disabled
@@ -28,6 +30,33 @@ _logger = logging.getLogger(__name__)
 # Defaults for LLM calls; callers may override via inference_params.
 _DEFAULT_MAX_TOKENS = 8192
 _DEFAULT_NUM_RETRIES = 5
+
+
+def _adapt_chat_params(
+    provider: str,
+    model_name: str,
+    params: dict[str, Any] | None,
+    has_tools: bool = False,
+) -> dict[str, Any] | None:
+    """Adapt Chat Completions parameters to the restrictions of the target model."""
+    if provider != "openai" or not model_name.startswith("gpt-6-luna"):
+        return params
+
+    params = dict(params or {})
+    # `max_completion_tokens` replaces the deprecated `max_tokens` but also counts reasoning
+    # tokens, which can use up the limit before the model writes any output.
+    has_max_tokens = (max_tokens := params.pop("max_tokens", None)) is not None
+    if has_max_tokens:
+        params.setdefault("max_completion_tokens", max_tokens)
+    # GPT-6 Luna rejects function tools and non-default sampling parameters unless reasoning is
+    # disabled.
+    if (
+        has_tools
+        or has_max_tokens
+        or any(params.get(key) not in (None, 1) for key in ("temperature", "top_p"))
+    ):
+        params.setdefault("reasoning_effort", "none")
+    return params
 
 
 def _resolve_model_for_gateway(endpoint_name: str) -> str | None:
@@ -119,9 +148,16 @@ def _call_llm(
     inference_params: dict[str, Any] | None = None,
     max_tokens: int = _DEFAULT_MAX_TOKENS,
     num_retries: int = _DEFAULT_NUM_RETRIES,
+    gateway_caller: GatewayCaller | None = None,
 ) -> Any:
-    if _is_litellm_available():
-        return _call_llm_via_litellm(
+    """
+    Args:
+        gateway_caller: The built-in feature to attribute the call to when ``model`` is a
+            ``gateway:/`` URI, so the gateway can break its usage down by feature.
+    """
+    call = _call_llm_via_litellm if _is_litellm_available() else _call_llm_via_gateway
+    with gateway_caller_context(gateway_caller):
+        return call(
             model,
             messages,
             json_mode=json_mode,
@@ -131,16 +167,6 @@ def _call_llm(
             max_tokens=max_tokens,
             num_retries=num_retries,
         )
-    return _call_llm_via_gateway(
-        model,
-        messages,
-        json_mode=json_mode,
-        response_format=response_format,
-        token_counter=token_counter,
-        inference_params=inference_params,
-        max_tokens=max_tokens,
-        num_retries=num_retries,
-    )
 
 
 def _call_llm_via_litellm(
@@ -156,7 +182,7 @@ def _call_llm_via_litellm(
 ) -> Any:
     from mlflow.genai.judges.adapters.litellm_adapter import _invoke_litellm
     from mlflow.genai.utils.gateway_utils import get_gateway_litellm_config
-    from mlflow.metrics.genai.model_utils import _parse_model_uri, convert_mlflow_uri_to_litellm
+    from mlflow.metrics.genai.model_utils import convert_mlflow_uri_to_litellm
 
     provider, model_name = _parse_model_uri(model)
 

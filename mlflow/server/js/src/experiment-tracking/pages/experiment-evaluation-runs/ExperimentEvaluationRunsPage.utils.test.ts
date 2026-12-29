@@ -1,4 +1,4 @@
-import { describe, it, expect } from '@jest/globals';
+import { describe, it, expect, jest } from '@jest/globals';
 import type { ExperimentEvaluationRunsGroupData } from './ExperimentEvaluationRunsPage.utils';
 import { flattenRunEntityOrGroupData, getGroupByRunsData, getNestedRuns } from './ExperimentEvaluationRunsPage.utils';
 import type { RunDatasetWithTags, RunEntity } from '../../types';
@@ -9,14 +9,20 @@ import {
   RunGroupingAggregateFunction,
 } from '../../components/experiment-page/utils/experimentPage.row-types';
 import { getParentRunTagName } from '../../actions';
+import { shouldEnableNewEvalRunsUi } from '../../../common/utils/FeatureUtils';
 
-const createMockDataset = (digest: string): RunDatasetWithTags => ({
+jest.mock('../../../common/utils/FeatureUtils', () => ({
+  ...jest.requireActual<typeof import('../../../common/utils/FeatureUtils')>('../../../common/utils/FeatureUtils'),
+  shouldEnableNewEvalRunsUi: jest.fn(() => true),
+}));
+
+const createMockDataset = (digest: string, source = 'source'): RunDatasetWithTags => ({
   dataset: {
     digest,
     name: 'dataset',
     profile: 'profile',
     schema: 'schema',
-    source: 'source',
+    source,
     sourceType: 'code',
   },
   tags: [],
@@ -86,6 +92,22 @@ describe('ExperimentEvaluationRunsPage.utils', () => {
 
       expect(result).toEqual(MOCK_RUNS);
       expect(result).toHaveLength(4);
+    });
+
+    it.each([
+      [true, 'stored'],
+      [false, 'inline'],
+    ])('selects the correct digest with the new UI flag set to %s', (enableNewEvalRunsUi, expectedDigest) => {
+      jest.mocked(shouldEnableNewEvalRunsUi).mockReturnValueOnce(enableNewEvalRunsUi);
+      const inline = createMockDataset('inline', '{invalid');
+      const stored = createMockDataset('stored', '{"dataset_id":"d-first"}');
+      const secondStored = createMockDataset('second-stored', '{"dataset_id":"d-second"}');
+      const runs = [createMockRun({ runUuid: 'run-1', datasets: [inline, stored, secondStored] })];
+      const result = getGroupByRunsData(runs, {
+        aggregateFunction: RunGroupingAggregateFunction.Average,
+        groupByKeys: [{ mode: RunGroupingMode.Dataset, groupByData: 'dataset' }],
+      });
+      expect(result).toMatchObject([{ groupKey: `Dataset: ${expectedDigest}` }]);
     });
 
     it('should group runs by dataset digest', () => {
@@ -459,6 +481,58 @@ describe('ExperimentEvaluationRunsPage.utils', () => {
       const result = flattenRunEntityOrGroupData([emptyGroup]);
 
       expect(result).toEqual([]);
+    });
+  });
+
+  describe('getGroupByRunsData with lineage keys', () => {
+    const scorersDigestTag = (digest: string, hashed = 2) => ({
+      key: 'mlflow.genaiEvaluate.scorersDigest',
+      value: JSON.stringify({ digest, hashed, total: 2 }),
+    });
+    const groupByTagKey = (groupByData: string): RunsGroupByConfig => ({
+      aggregateFunction: RunGroupingAggregateFunction.Average,
+      groupByKeys: [{ mode: RunGroupingMode.Tag, groupByData }],
+    });
+
+    it('groups runs by the scorers digest, and keeps partial digests out of complete groups', () => {
+      const runs = [
+        createMockRun({ runUuid: 'a', tags: [scorersDigestTag('sha256:same', 2)] }),
+        createMockRun({ runUuid: 'b', tags: [scorersDigestTag('sha256:same', 1)] }),
+        createMockRun({ runUuid: 'c', tags: [scorersDigestTag('sha256:other')] }),
+        createMockRun({ runUuid: 'd' }),
+      ];
+
+      const groups = getGroupByRunsData(runs, groupByTagKey('mlflow.genaiEvaluate.scorersDigest')).map(
+        (group) => group as ExperimentEvaluationRunsGroupData,
+      );
+
+      expect(groups.map((group) => [group.groupValues[0].value, group.subRuns.map((run) => run.info.runUuid)])).toEqual(
+        [
+          ['sha256:same', ['a']],
+          ['sha256:same partial:1/2', ['b']],
+          ['sha256:other', ['c']],
+          [null, ['d']],
+        ],
+      );
+    });
+
+    it('groups runs by the agent URI, else the agent function', () => {
+      const runs = [
+        createMockRun({ runUuid: 'a', tags: [{ key: 'mlflow.genaiEvaluate.agent.uri', value: 'endpoints:/agent' }] }),
+        createMockRun({ runUuid: 'b', tags: [{ key: 'mlflow.genaiEvaluate.agent.function', value: 'pkg.predict' }] }),
+        createMockRun({ runUuid: 'c', tags: [{ key: 'mlflow.genaiEvaluate.agent.uri', value: 'endpoints:/agent' }] }),
+      ];
+
+      const groups = getGroupByRunsData(runs, groupByTagKey('mlflow.genaiEvaluate.agent')).map(
+        (group) => group as ExperimentEvaluationRunsGroupData,
+      );
+
+      expect(groups.map((group) => [group.groupValues[0].value, group.subRuns.map((run) => run.info.runUuid)])).toEqual(
+        [
+          ['endpoints:/agent', ['a', 'c']],
+          ['pkg.predict', ['b']],
+        ],
+      );
     });
   });
 });

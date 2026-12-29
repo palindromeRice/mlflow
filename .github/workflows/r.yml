@@ -10,17 +10,26 @@ on:
       - "docs/**"
       - "**.md"
       - "dev/clint/**"
+      - ".github/ISSUE_TEMPLATE/**"
       - ".github/workflows/copilot-*.yml"
       - ".github/workflows/docs.yml"
       - ".github/workflows/preview-docs.yml"
+      - ".github/workflows/triage.yml"
+      - ".github/workflows/review.yml"
+      - ".github/workflows/resolve.yml"
+      - ".github/workflows/repair.yml"
+      - ".github/workflows/nightly.yml"
+      - ".github/workflows/merge.yml"
       - "mlflow/server/js/**"
       - ".github/workflows/js.yml"
       - "libs/typescript/**"
       - ".github/workflows/typescript.yml"
       - ".claude/**"
+      - "bin/**"
+      - ".pre-commit-config.yaml"
   schedule:
-    # Run this workflow daily at 13:00 UTC
-    - cron: "0 13 * * *"
+    - cron: "0 2 * * *"
+      timezone: "Asia/Tokyo"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
@@ -44,7 +53,7 @@ jobs:
     permissions:
       contents: read
     cache-mode: write
-    if: github.event_name == 'push' || (github.event_name == 'schedule' && github.repository == 'mlflow/dev') || github.event_name == 'pull_request'
+    if: github.event_name == 'push' || (github.event_name == 'schedule' && github.repository == 'mlflow/mlflow') || github.event_name == 'pull_request'
     defaults:
       run:
         working-directory: mlflow/R/mlflow
@@ -56,7 +65,7 @@ jobs:
       - uses: ./.github/actions/setup-python
       - uses: ./.github/actions/setup-pyenv
       - uses: ./.github/actions/setup-java
-      - uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2.14.0
+      - uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2.14.1
       # This step dumps the current set of R dependencies and R version into files to be used
       # as a cache key when caching/restoring R dependencies.
       - name: Dump dependencies

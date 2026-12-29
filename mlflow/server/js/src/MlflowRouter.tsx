@@ -32,6 +32,7 @@ import { getGatewayRouteDefs } from './gateway/route-defs';
 import { getAccountRouteDefs } from './account/route-defs';
 import { getAdminRouteDefs } from './admin/route-defs';
 import { getMCPRegistryRouteDefs } from './mcp-registry/route-defs';
+import { getSkillRegistryRouteDefs } from './skill-registry/route-defs';
 import { DEV_USER_SWITCHER_ENABLED } from './admin/DevUserSwitcher';
 import { useInitializeExperimentRunColors } from './experiment-tracking/components/experiment-page/hooks/useExperimentRunColor';
 import { IssueDetectionJobNotifications } from './experiment-tracking/components/experiment-page/components/traces-v3/IssueDetectionJobNotifications';
@@ -109,7 +110,7 @@ const MlflowRootLayout = ({
                   backgroundColor: theme.colors.backgroundPrimary,
                   margin: theme.spacing.sm,
                   borderRadius: theme.borders.borderRadiusMd,
-                  boxShadow: theme.shadows.md,
+                  boxShadow: 'var(--db-elevation-low)',
                   overflowX: 'auto',
                 }}
               >
@@ -244,6 +245,7 @@ export const MlflowRouter = () => {
       ...getModelRegistryRouteDefs(),
       ...(gatewayEnabled ? getGatewayRouteDefs() : []),
       ...getMCPRegistryRouteDefs(),
+      ...getSkillRegistryRouteDefs(),
       ...getAccountRouteDefs(),
       ...getAdminRouteDefs(),
       ...getCommonRouteDefs(),

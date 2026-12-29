@@ -15,10 +15,14 @@ import base64
 import json
 import logging
 import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from google.protobuf.json_format import Error as ProtoJsonError
+from google.protobuf.json_format import MessageToDict
 from google.protobuf.json_format import Parse as ParseJsonProto
 from google.protobuf.message import DecodeError
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
@@ -27,8 +31,9 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 )
 
 from mlflow.entities.span import Span
+from mlflow.environment_variables import MLFLOW_OTLP_MAX_SPANS_PER_REQUEST
 from mlflow.exceptions import MlflowException
-from mlflow.server.handlers import _get_tracking_store
+from mlflow.server.handlers import _HANDLER_BLOCKED_TRACE_TAGS, _get_tracking_store
 from mlflow.server.otlp_metrics import (
     INGESTION_ERRORS,
     REQUEST_DURATION,
@@ -38,6 +43,7 @@ from mlflow.server.otlp_metrics import (
 )
 from mlflow.telemetry.events import TraceSource, TracesReceivedByServerEvent
 from mlflow.telemetry.track import _record_event
+from mlflow.tracing.constant import SpanAttributeKey
 from mlflow.tracing.utils import dump_span_attribute_value
 from mlflow.tracing.utils.otlp import (
     MLFLOW_EXPERIMENT_ID_HEADER,
@@ -94,14 +100,156 @@ def _convert_otlp_json_ids_to_base64(body: bytes) -> bytes:
     for resource_span in data.get("resourceSpans", []):
         for scope_span in resource_span.get("scopeSpans", []):
             for span in scope_span.get("spans", []):
-                for field in _OTLP_HEX_ID_FIELDS:
-                    if hex_val := span.get(field):
-                        span[field] = base64.b64encode(bytes.fromhex(hex_val)).decode("ascii")
+                for span_or_link in [span, *(span.get("links") or [])]:
+                    for field in _OTLP_HEX_ID_FIELDS:
+                        if hex_val := span_or_link.get(field):
+                            span_or_link[field] = base64.b64encode(bytes.fromhex(hex_val)).decode(
+                                "ascii"
+                            )
     return json.dumps(data).encode("utf-8")
+
+
+@dataclass
+class _ParsedOtlpSpans:
+    spans: list[Span]
+    completed_trace_ids: set[str]
+    service_names: set[str]
+
+
+def _parse_otlp_spans(
+    body: bytes, media_type: str, content_encoding: str | None
+) -> _ParsedOtlpSpans:
+    # Decompressing and parsing are CPU-bound and scale with the decompressed size of the
+    # request, so the handler runs this function in a worker thread rather than on the
+    # event loop, where it would stall every other request served by the worker.
+    if content_encoding:
+        body = decompress_otlp_body(body, content_encoding.lower())
+
+    # Parse payload — supports both protobuf and JSON encoding per the OTLP spec:
+    # https://opentelemetry.io/docs/specs/otlp/#otlphttp
+    parsed_request = ExportTraceServiceRequest()
+
+    try:
+        if media_type == "application/json":
+            # OTLP JSON encodes trace_id/span_id as hex strings, but protobuf's
+            # JSON mapping expects base64 for `bytes` fields (per proto3 spec).
+            # We must convert hex→base64 before calling Parse(), otherwise the
+            # IDs are decoded incorrectly and overflow downstream int conversions.
+            body = _convert_otlp_json_ids_to_base64(body)
+            ParseJsonProto(body, parsed_request, ignore_unknown_fields=True)
+        else:
+            # In Python protobuf library 5.x, ParseFromString may not raise
+            # DecodeError on invalid data
+            parsed_request.ParseFromString(body)
+
+        if not parsed_request.resource_spans:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid OpenTelemetry format - no spans found",
+            )
+
+    except (DecodeError, ProtoJsonError, json.JSONDecodeError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid OpenTelemetry format",
+        )
+
+    max_spans = MLFLOW_OTLP_MAX_SPANS_PER_REQUEST.get()
+    num_spans = sum(
+        len(scope_span.spans)
+        for resource_span in parsed_request.resource_spans
+        for scope_span in resource_span.scope_spans
+    )
+    if num_spans > max_spans:
+        # OTel exporters don't print response bodies, so log the rejection server-side.
+        _logger.warning(
+            "Rejecting OTLP trace export request to %s: it contains %d spans, which exceeds "
+            "the maximum of %d spans per request set by %s.",
+            OTLP_TRACES_PATH,
+            num_spans,
+            max_spans,
+            MLFLOW_OTLP_MAX_SPANS_PER_REQUEST.name,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=(
+                f"OTLP trace export request contains {num_spans} spans, which exceeds the "
+                f"maximum of {max_spans} spans per request. Send smaller batches or set "
+                f"{MLFLOW_OTLP_MAX_SPANS_PER_REQUEST.name} to raise this limit."
+            ),
+        )
+
+    all_spans = []
+    completed_trace_ids = set()
+    service_names = set()
+    for resource_span in parsed_request.resource_spans:
+        # Extract service.name from resource attributes for telemetry and root span propagation
+        resource_service_name = None
+        for attr in resource_span.resource.attributes:
+            if attr.key == "service.name":
+                value = _decode_otel_proto_anyvalue(attr.value)
+                if value is not None and str(value) in _KNOWN_SERVICE_NAMES:
+                    resource_service_name = str(value)
+                    service_names.add(resource_service_name)
+                break
+
+        resource = resource_span.resource
+        for scope_span in resource_span.scope_spans:
+            for otel_proto_span in scope_span.spans:
+                try:
+                    mlflow_span = Span.from_otel_proto(
+                        otel_proto_span, resource=resource, keep_json_string_attributes=True
+                    )
+
+                    # Propagate service.name onto root spans so it's visible
+                    # in the UI. Per the OTel resource spec, resource attrs
+                    # describe the entity producing telemetry:
+                    # https://opentelemetry.io/docs/specs/otel/resource/sdk/
+                    if mlflow_span.parent_id is None:
+                        completed_trace_ids.add(mlflow_span.trace_id)
+                        if resource_service_name:
+                            mlflow_span._span._attributes["service.name"] = (
+                                dump_span_attribute_value(resource_service_name)
+                            )
+                        # Root span "mlflow.traceTag.<key>" attributes become trace tags,
+                        # so drop the system-managed ones like the trace handlers do.
+                        for key in _HANDLER_BLOCKED_TRACE_TAGS:
+                            mlflow_span._span._attributes.pop(
+                                SpanAttributeKey.TRACE_TAG_PREFIX + key, None
+                            )
+
+                    all_spans.append(mlflow_span)
+                except Exception:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Cannot convert OpenTelemetry span to MLflow span",
+                    )
+
+    return _ParsedOtlpSpans(
+        spans=all_spans, completed_trace_ids=completed_trace_ids, service_names=service_names
+    )
 
 
 # Create FastAPI router for OTel endpoints
 otel_router = APIRouter(prefix=OTLP_TRACES_PATH, tags=["OpenTelemetry"])
+
+
+def log_missing_experiment_id_header() -> None:
+    # OTel exporters don't print response bodies, so without this the server logs only the
+    # access line for a rejected export.
+    _logger.warning(
+        "Rejecting OTLP trace export request to %s: missing or empty required '%s' header. "
+        "Set it on the exporter, e.g. OTEL_EXPORTER_OTLP_TRACES_HEADERS=%s=<experiment id>.",
+        OTLP_TRACES_PATH,
+        MLFLOW_EXPERIMENT_ID_HEADER,
+        MLFLOW_EXPERIMENT_ID_HEADER,
+    )
+
+
+def is_missing_experiment_id_header_error(path: str, errors: Sequence[Mapping[str, Any]]) -> bool:
+    return path.rstrip("/").endswith(OTLP_TRACES_PATH) and any(
+        tuple(error.get("loc", ())) == ("header", MLFLOW_EXPERIMENT_ID_HEADER) for error in errors
+    )
 
 
 @otel_router.post("", status_code=200)
@@ -121,7 +269,7 @@ async def export_traces(
     """
     Export trace spans to MLflow via the OpenTelemetry protocol.
 
-    This endpoint accepts OTLP/HTTP protobuf trace export requests.
+    This endpoint accepts OTLP/HTTP protobuf and JSON trace export requests.
     Protobuf format reference: https://opentelemetry.io/docs/specs/otlp/#binary-protobuf-encoding
 
     Note: All spans in the batch are persisted in a single log_spans() call. If that
@@ -129,7 +277,7 @@ async def export_traces(
     supported; clients that need per-trace error isolation should batch by trace.
 
     Args:
-        request: OTel ExportTraceServiceRequest in protobuf format
+        request: OTel ExportTraceServiceRequest in protobuf or JSON format
         x_mlflow_experiment_id: Required header containing the experiment ID
         x_mlflow_run_id: Optional header containing the run ID to associate with ingested traces
         content_type: Content-Type header from the request
@@ -138,11 +286,18 @@ async def export_traces(
         x_mlflow_workspace: Optional workspace header if using MLflow workspaces
 
     Returns:
-        FastAPI Response with ExportTraceServiceResponse in protobuf format
+        FastAPI Response with ExportTraceServiceResponse, encoded to match the request
 
     Raises:
         HTTPException: If the request is invalid or span logging fails
     """
+    if not x_mlflow_experiment_id.strip():
+        log_missing_experiment_id_header()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"The '{MLFLOW_EXPERIMENT_ID_HEADER}' header must not be empty.",
+        )
+
     start_time = time.perf_counter()
 
     try:
@@ -160,75 +315,10 @@ async def export_traces(
         body = await request.body()
         if REQUEST_PAYLOAD_BYTES is not None:
             REQUEST_PAYLOAD_BYTES.observe(len(body))
-        if content_encoding:
-            body = decompress_otlp_body(body, content_encoding.lower())
-
-        # Parse payload — supports both protobuf and JSON encoding per the OTLP spec:
-        # https://opentelemetry.io/docs/specs/otlp/#otlphttp
-        parsed_request = ExportTraceServiceRequest()
-
-        try:
-            if media_type == "application/json":
-                # OTLP JSON encodes trace_id/span_id as hex strings, but protobuf's
-                # JSON mapping expects base64 for `bytes` fields (per proto3 spec).
-                # We must convert hex→base64 before calling Parse(), otherwise the
-                # IDs are decoded incorrectly and overflow downstream int conversions.
-                body = _convert_otlp_json_ids_to_base64(body)
-                ParseJsonProto(body, parsed_request, ignore_unknown_fields=True)
-            else:
-                # In Python protobuf library 5.x, ParseFromString may not raise
-                # DecodeError on invalid data
-                parsed_request.ParseFromString(body)
-
-            if not parsed_request.resource_spans:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Invalid OpenTelemetry format - no spans found",
-                )
-
-        except (DecodeError, ProtoJsonError, json.JSONDecodeError, ValueError):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid OpenTelemetry format",
-            )
-
-        all_spans = []
-        completed_trace_ids = set()
-        service_names = set()
-        for resource_span in parsed_request.resource_spans:
-            # Extract service.name from resource attributes for telemetry and root span propagation
-            resource_service_name = None
-            for attr in resource_span.resource.attributes:
-                if attr.key == "service.name":
-                    value = _decode_otel_proto_anyvalue(attr.value)
-                    if value is not None and str(value) in _KNOWN_SERVICE_NAMES:
-                        resource_service_name = str(value)
-                        service_names.add(resource_service_name)
-                    break
-
-            resource = resource_span.resource
-            for scope_span in resource_span.scope_spans:
-                for otel_proto_span in scope_span.spans:
-                    try:
-                        mlflow_span = Span.from_otel_proto(otel_proto_span, resource=resource)
-
-                        # Propagate service.name onto root spans so it's visible
-                        # in the UI. Per the OTel resource spec, resource attrs
-                        # describe the entity producing telemetry:
-                        # https://opentelemetry.io/docs/specs/otel/resource/sdk/
-                        if mlflow_span.parent_id is None:
-                            completed_trace_ids.add(mlflow_span.trace_id)
-                            if resource_service_name:
-                                mlflow_span._span._attributes["service.name"] = (
-                                    dump_span_attribute_value(resource_service_name)
-                                )
-
-                        all_spans.append(mlflow_span)
-                    except Exception:
-                        raise HTTPException(
-                            status_code=422,
-                            detail="Cannot convert OpenTelemetry span to MLflow span",
-                        )
+        parsed = await asyncio.to_thread(_parse_otlp_spans, body, media_type, content_encoding)
+        all_spans = parsed.spans
+        completed_trace_ids = parsed.completed_trace_ids
+        service_names = parsed.service_names
 
         span_count = len(all_spans)
 
@@ -290,8 +380,11 @@ async def export_traces(
 
                 _record_event(TracesReceivedByServerEvent, event_params)
 
-        # Return protobuf response as per OTLP specification
+        # Per the OTLP spec, the response must use the same encoding as the request:
+        # https://opentelemetry.io/docs/specs/otlp/#otlphttp-response
         response_message = ExportTraceServiceResponse()
+        if media_type == "application/json":
+            return JSONResponse(content=MessageToDict(response_message), status_code=200)
         response_bytes = response_message.SerializeToString()
         return Response(
             content=response_bytes,

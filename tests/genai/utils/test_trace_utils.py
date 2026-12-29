@@ -1,15 +1,17 @@
 import asyncio
 import json
 from collections import OrderedDict
+from datetime import date
+from decimal import Decimal
 from typing import Any
 from unittest import mock
 
-import httpx
 import numpy as np
 import openai
 import pandas as pd
 import pytest
 from opentelemetry.sdk.trace import ReadableSpan as OTelReadableSpan
+from packaging.version import Version
 
 import mlflow
 from mlflow.entities.assessment import Expectation
@@ -24,6 +26,7 @@ from mlflow.genai.scorers.base import scorer
 from mlflow.genai.utils.trace_utils import (
     _does_store_support_trace_linking,
     _extract_tool_name_from_span,
+    _get_assessment_values,
     _parse_chunk,
     _should_keep_trace,
     _try_extract_available_tools_with_llm,
@@ -37,6 +40,8 @@ from mlflow.genai.utils.trace_utils import (
     extract_request_from_trace,
     extract_response_from_trace,
     extract_retrieval_context_from_trace,
+    extract_tools_called_from_trace,
+    is_empty_response_trace,
     parse_inputs_to_str,
     parse_outputs_to_str,
     parse_tool_call_messages_from_trace,
@@ -47,8 +52,15 @@ from mlflow.tracing import set_span_chat_tools
 from mlflow.tracing.constant import TraceMetadataKey
 from mlflow.tracing.utils import build_otel_context
 from mlflow.types.chat import ChatTool, FunctionToolDefinition
+from mlflow.types.responses import ResponsesAgentResponse
 
 from tests.tracing.helper import create_test_trace_info, get_traces, purge_traces
+
+# openai>=3 sends requests through `httpx2` instead of `httpx`.
+if Version(openai.__version__).major >= 3:
+    import httpx2 as httpx
+else:
+    import httpx
 
 
 def httpx_send_patch(request, *args, **kwargs):
@@ -81,11 +93,12 @@ def get_openai_predict_fn(with_tracing=False):
         mlflow.openai.autolog()
 
     def predict_fn(request):
-        with mock.patch("httpx.Client.send", side_effect=httpx_send_patch):
+        with mock.patch.object(httpx.Client, "send", side_effect=httpx_send_patch) as mock_send:
             response = openai.OpenAI().chat.completions.create(
                 messages=request["messages"],
                 model="gpt-4o-mini",
             )
+            mock_send.assert_called_once()
             return response.choices[0].message.content
 
     return predict_fn
@@ -402,6 +415,64 @@ def create_span(
             ],
             {"0000000000000001": []},
         ),
+        # one retrieval step - Haystack outputs
+        (
+            [
+                create_span(
+                    span_id=1,
+                    parent_id=None,
+                    inputs="What is the capital of France?",
+                    outputs={"documents": [{"id": "1", "content": "doc 1", "score": 1.8}]},
+                    span_type=SpanType.RETRIEVER,
+                ),
+            ],
+            {"0000000000000001": [{"content": "doc 1"}]},
+        ),
+        # one retrieval step - Haystack SentenceWindowRetriever outputs
+        (
+            [
+                create_span(
+                    span_id=1,
+                    parent_id=None,
+                    inputs="What is the capital of France?",
+                    outputs={
+                        "context_windows": ["doc 1 doc 2"],
+                        "context_documents": [
+                            {"id": "1", "content": "doc 1"},
+                            {"id": "2", "content": "doc 2"},
+                        ],
+                    },
+                    span_type=SpanType.RETRIEVER,
+                ),
+            ],
+            {"0000000000000001": [{"content": "doc 1"}, {"content": "doc 2"}]},
+        ),
+        # one retrieval step - DSPy outputs
+        (
+            [
+                create_span(
+                    span_id=1,
+                    parent_id=None,
+                    inputs="What is the capital of France?",
+                    outputs={"passages": ["doc 1", "doc 2"]},
+                    span_type=SpanType.RETRIEVER,
+                ),
+            ],
+            {"0000000000000001": [{"content": "doc 1"}, {"content": "doc 2"}]},
+        ),
+        # one retrieval step - wrapped empty outputs
+        (
+            [
+                create_span(
+                    span_id=1,
+                    parent_id=None,
+                    inputs="What is the capital of France?",
+                    outputs={"documents": []},
+                    span_type=SpanType.RETRIEVER,
+                ),
+            ],
+            {"0000000000000001": []},
+        ),
         # no retrieval steps
         (
             [
@@ -537,6 +608,61 @@ def test_parse_inputs_to_str(input_data, expected):
         ),
         # List of strings
         (["Response content"], "Response content"),
+        (
+            ["Sure, here are the details.", "Email john@example.com"],
+            "Sure, here are the details.\nEmail john@example.com",
+        ),
+        (
+            [
+                {"choices": [{"message": {"role": "assistant", "content": "First answer"}}]},
+                {"key": "value"},
+            ],
+            'First answer\n{"key": "value"}',
+        ),
+        # List of chat messages
+        (
+            [
+                {"role": "user", "content": "What is MLflow?"},
+                {"role": "assistant", "content": "MLflow is an ML platform."},
+            ],
+            "MLflow is an ML platform.",
+        ),
+        (
+            [
+                {"role": "user", "content": "What is MLflow?"},
+                {"role": "assistant", "content": [{"type": "text", "text": "An ML platform."}]},
+            ],
+            "An ML platform.",
+        ),
+        (
+            [
+                {"role": "system", "content": "Be concise."},
+                {"role": "developer", "content": "Use the tools."},
+                {"role": "user", "content": "What is MLflow?"},
+                {"role": "function", "content": "Function result"},
+                {"role": "tool", "content": "Tool result"},
+                {"role": "assistant", "content": "An ML platform."},
+            ],
+            "An ML platform.",
+        ),
+        # Assistant-only messages, such as n > 1 choices, are separate outputs
+        (
+            [
+                {"role": "assistant", "content": "First reply"},
+                {"role": "assistant", "content": "Second reply"},
+            ],
+            '{"role": "assistant", "content": "First reply"}\n'
+            '{"role": "assistant", "content": "Second reply"}',
+        ),
+        # List of dicts that aren't chat messages
+        (
+            [{"content": "doc 1"}, {"content": "doc 2"}],
+            '{"content": "doc 1"}\n{"content": "doc 2"}',
+        ),
+        (
+            [{"role": "admin", "content": "note 1"}, {"role": "user", "content": "note 2"}],
+            '{"role": "admin", "content": "note 1"}\n{"role": "user", "content": "note 2"}',
+        ),
         # ChatAgent response with multiple messages
         (
             [
@@ -629,6 +755,184 @@ def test_parse_inputs_to_str(input_data, expected):
 )
 def test_parse_outputs_to_str(output_data, expected):
     assert parse_outputs_to_str(output_data) == expected
+
+
+@pytest.mark.parametrize(
+    ("output_data", "expected"),
+    [
+        (4, "4"),
+        (0, "0"),
+        (3.5, "3.5"),
+        (True, "true"),
+        (False, "false"),
+        ([], "[]"),
+        ([3, 4], "3\n4"),
+        # Values that TraceJSONEncoder stringifies must not gain literal quotes
+        (Decimal("1.5"), "1.5"),
+        (date(2026, 1, 2), "2026-01-02"),
+        ([Decimal("1.5")], "1.5"),
+    ],
+)
+def test_parse_outputs_to_str_non_dict_values(output_data, expected):
+    assert parse_outputs_to_str(output_data) == expected
+
+
+@pytest.mark.parametrize("response_format", ["dict", "model", "list"])
+def test_parse_outputs_to_str_responses_api_multiple_text_parts(response_format):
+    output = {
+        "output": [
+            {
+                "id": "msg_previous",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Previous answer"}],
+            },
+            {
+                "id": "msg_final",
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": ""},
+                    {"type": "output_text", "text": "First sentence."},
+                    {"type": "output_text", "text": " "},
+                    {"type": "output_text", "text": "Second sentence.\n"},
+                    {"type": "output_text", "text": "Final sentence."},
+                ],
+            },
+        ]
+    }
+    if response_format == "model":
+        output = ResponsesAgentResponse(**output)
+    elif response_format == "list":
+        output = [output]
+
+    assert parse_outputs_to_str(output) == "First sentence. Second sentence.\nFinal sentence."
+
+
+def test_parse_outputs_to_str_responses_api_mixed_content():
+    output = {
+        "output": [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Before "},
+                    {"type": "image", "image_url": "https://example.com/image.png"},
+                    {"type": "output_text", "text": "and after."},
+                ],
+            }
+        ]
+    }
+
+    assert parse_outputs_to_str(output) == "Before and after."
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        [],
+        [{"type": "image", "image_url": "https://example.com/image.png"}],
+        [{"type": "output_text"}],
+        [{"type": "output_text", "text": None}],
+        [{"type": "output_text", "text": "Valid text"}, {"type": "output_text", "text": 42}],
+    ],
+)
+def test_parse_outputs_to_str_responses_api_fallback(content):
+    output = [{"type": "message", "role": "assistant", "content": content}]
+
+    assert parse_outputs_to_str({"output": output}) == json.dumps(output)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        pytest.param(
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "First part."},
+                    {"type": "text", "text": "Second part."},
+                ],
+            },
+            id="anthropic",
+        ),
+        pytest.param(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": "First part."}, {"text": "Second part."}],
+                        }
+                    }
+                ]
+            },
+            id="gemini",
+        ),
+        pytest.param(
+            {
+                "output": {
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"text": "First part."}, {"text": "Second part."}],
+                    }
+                }
+            },
+            id="bedrock-converse",
+        ),
+    ],
+)
+def test_parse_outputs_to_str_preserves_multipart_fallback(output):
+    assert json.loads(parse_outputs_to_str(output)) == output
+
+
+def _chat_output(output_format, content):
+    message = {"role": "assistant", "content": content}
+    if output_format == "choices":
+        return {"choices": [{"message": message}]}
+    return {"messages": [{"role": "user", "content": "User message"}, message]}
+
+
+@pytest.mark.parametrize("output_format", ["choices", "messages"])
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ([{"type": "text", "text": "Answer"}], "Answer"),
+        (
+            [{"type": "text", "text": "First part. "}, {"type": "text", "text": "Second part."}],
+            "First part. Second part.",
+        ),
+        (
+            [
+                {"type": "thinking", "thinking": "Let me think"},
+                {"type": "text", "text": "Answer"},
+                {"type": "tool_use", "id": "1", "name": "search", "input": {}},
+            ],
+            "Answer",
+        ),
+        # LangChain messages can mix plain strings with content blocks
+        (["First part. ", {"type": "text", "text": "Second part."}], "First part. Second part."),
+    ],
+)
+def test_parse_outputs_to_str_chat_content_blocks(output_format, content, expected):
+    assert parse_outputs_to_str(_chat_output(output_format, content)) == expected
+
+
+@pytest.mark.parametrize("output_format", ["choices", "messages"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        None,
+        [],
+        [{"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}],
+        [{"type": "text"}],
+        [{"type": "text", "text": "Valid text"}, {"type": "text", "text": 42}],
+    ],
+)
+def test_parse_outputs_to_str_chat_content_blocks_fallback(output_format, content):
+    output = _chat_output(output_format, content)
+    assert json.loads(parse_outputs_to_str(output)) == output
 
 
 @pytest.mark.parametrize(
@@ -975,6 +1279,27 @@ def test_create_minimal_trace_restores_session_metadata():
     assert trace.data._get_root_span().outputs == "answer"
 
 
+@pytest.mark.parametrize(("outputs", "expected"), [(None, True), ("", False), ("answer", False)])
+def test_is_empty_response_trace_for_minimal_trace(outputs, expected):
+    eval_item = EvalItem(
+        request_id="req-123", inputs={"question": "test"}, outputs=outputs, expectations={}
+    )
+
+    assert is_empty_response_trace(create_minimal_trace(eval_item)) is expected
+
+
+def test_is_empty_response_trace_false_when_response_may_be_elsewhere():
+    with mlflow.start_span() as unrecorded:
+        unrecorded.set_inputs({"question": "test"})
+    with mlflow.start_span() as parent:
+        parent.set_outputs(None)
+        with mlflow.start_span() as child:
+            child.set_outputs("answer")
+
+    assert not is_empty_response_trace(mlflow.get_trace(unrecorded.trace_id))
+    assert not is_empty_response_trace(mlflow.get_trace(parent.trace_id))
+
+
 def test_create_minimal_trace_without_source():
     eval_item = EvalItem(
         request_id="req-123",
@@ -1076,6 +1401,24 @@ def test_parse_tool_call_messages_from_trace_tool_without_outputs():
     }
 
 
+def test_extract_tools_called_from_trace_keeps_falsy_outputs():
+    with mlflow.start_span(name="root") as root_span:
+        with mlflow.start_span(name="is_in_stock", span_type=SpanType.TOOL) as tool_span:
+            tool_span.set_inputs({"item": "apple"})
+            tool_span.set_outputs(False)
+        with mlflow.start_span(name="count_orders", span_type=SpanType.TOOL) as tool_span:
+            tool_span.set_inputs({"user": "bob"})
+            tool_span.set_outputs(0)
+
+    trace = mlflow.get_trace(root_span.trace_id)
+
+    assert [call.outputs for call in extract_tools_called_from_trace(trace)] == [False, 0]
+    assert [m["content"] for m in parse_tool_call_messages_from_trace(trace)] == [
+        "Tool: is_in_stock\nInputs: {'item': 'apple'}\nOutputs: False",
+        "Tool: count_orders\nInputs: {'user': 'bob'}\nOutputs: 0",
+    ]
+
+
 def test_extract_tool_name_from_span_uses_span_name_by_default():
     with mlflow.start_span(name="root") as root_span:
         root_span.set_inputs({"query": "test"})
@@ -1106,6 +1449,194 @@ def test_extract_tool_name_from_span_extracts_from_call_tool_name():
     tool_spans = trace.search_spans(span_type=SpanType.TOOL)
 
     assert _extract_tool_name_from_span(tool_spans[0]) == "list_client"
+
+
+def test_extract_tool_name_from_span_extracts_from_genai_semconv_tool_name():
+    with mlflow.start_span(name="root") as root_span:
+        with mlflow.start_span(name="execute_tool log_food", span_type=SpanType.TOOL) as tool_span:
+            tool_span.set_attribute("gen_ai.tool.name", "log_food")
+
+    trace = mlflow.get_trace(root_span.trace_id)
+    tool_spans = trace.search_spans(span_type=SpanType.TOOL)
+
+    assert _extract_tool_name_from_span(tool_spans[0]) == "log_food"
+    assert [call.name for call in extract_tools_called_from_trace(trace)] == ["log_food"]
+
+
+def test_extract_tools_called_from_trace_skips_google_adk_merged_tool_span():
+    with mlflow.start_span(name="root") as root_span:
+        with mlflow.start_span(name="execute_tool log_food", span_type=SpanType.TOOL) as span:
+            span.set_attribute("gen_ai.tool.name", "log_food")
+            span.set_inputs({"food": "bread"})
+        with mlflow.start_span(name="execute_tool (merged)", span_type=SpanType.TOOL) as span:
+            span.set_attribute("gen_ai.tool.name", "(merged tools)")
+            span.set_inputs("N/A")
+
+    trace = mlflow.get_trace(root_span.trace_id)
+
+    assert [call.name for call in extract_tools_called_from_trace(trace)] == ["log_food"]
+
+
+@pytest.mark.parametrize(
+    ("span_name", "attributes", "inputs", "expected_name", "expected_arguments"),
+    [
+        pytest.param(
+            "Tool.get_weather",
+            {"name": "get_weather", "description": "Get the weather."},
+            {"location": "Paris"},
+            "get_weather",
+            {"location": "Paris"},
+            id="dspy",
+        ),
+        pytest.param(
+            "Tool.submit",
+            {"name": "submit", "description": "Submit a ticket."},
+            {"title": "Bug"},
+            "submit",
+            {"title": "Bug"},
+            id="dspy-user-defined-submit",
+        ),
+        pytest.param(
+            "FunctionTool.acall",
+            {"name": "get_weather", "description": "Get the weather."},
+            {"kwargs": {"location": "Paris"}},
+            "get_weather",
+            {"location": "Paris"},
+            id="llama_index-async",
+        ),
+        pytest.param(
+            "QueryEngineTool.call",
+            {"name": "docs", "description": "Search the docs."},
+            {"kwargs": {"input": "tracing"}},
+            "docs",
+            {"input": "tracing"},
+            id="llama_index-sync",
+        ),
+        pytest.param(
+            "FunctionTool.call",
+            {"name": "get_weather", "description": "Get the weather."},
+            {"args": ["Paris"], "kwargs": {"unit": "C"}},
+            "get_weather",
+            {"args": ["Paris"], "kwargs": {"unit": "C"}},
+            id="llama_index-positional-args",
+        ),
+        pytest.param(
+            "get_weather",
+            {},
+            {"tool_name": "get_weather", "tool_args": {"location": "Paris"}},
+            "get_weather",
+            {"location": "Paris"},
+            id="crewai",
+        ),
+        pytest.param(
+            "get_weather",
+            {},
+            {"tool_name": "get_weather", "tool_args": ["Paris"]},
+            "get_weather",
+            {"tool_name": "get_weather", "tool_args": ["Paris"]},
+            id="crewai-non-dict-args",
+        ),
+        pytest.param(
+            "run_tool",
+            {"name": "custom"},
+            {"tool_name": "get_weather", "tool_args": {"location": "Paris"}},
+            "run_tool",
+            {"tool_name": "get_weather", "tool_args": {"location": "Paris"}},
+            id="custom-span-with-tool-args",
+        ),
+        pytest.param(
+            "my_tool",
+            {"name": "custom"},
+            {"kwargs": {"a": 1}},
+            "my_tool",
+            {"kwargs": {"a": 1}},
+            id="custom-span-with-kwargs",
+        ),
+    ],
+)
+def test_extract_tools_called_from_trace_normalizes_autolog_tool_spans(
+    span_name, attributes, inputs, expected_name, expected_arguments
+):
+    with mlflow.start_span(name="root") as root_span:
+        with mlflow.start_span(
+            name=span_name, span_type=SpanType.TOOL, attributes=attributes
+        ) as tool_span:
+            tool_span.set_inputs(inputs)
+
+    trace = mlflow.get_trace(root_span.trace_id)
+
+    [call] = extract_tools_called_from_trace(trace)
+    assert call.name == expected_name
+    assert call.arguments == expected_arguments
+
+
+def test_extract_tools_called_from_trace_skips_dspy_react_submit_tool_span():
+    with mlflow.start_span(name="ReAct.forward") as root_span:
+        with mlflow.start_span(
+            name="Tool.get_weather", span_type=SpanType.TOOL, attributes={"name": "get_weather"}
+        ) as span:
+            span.set_inputs({"location": "Paris"})
+        with mlflow.start_span(
+            name="Tool.submit",
+            span_type=SpanType.TOOL,
+            attributes={
+                "name": "submit",
+                "description": "Submit the final outputs for the task.",
+            },
+        ) as span:
+            span.set_inputs({"answer": "Sunny"})
+
+    trace = mlflow.get_trace(root_span.trace_id)
+
+    assert [call.name for call in extract_tools_called_from_trace(trace)] == ["get_weather"]
+
+
+@pytest.mark.parametrize(
+    "span_names",
+    [
+        ["FunctionTool.__call__", "FunctionTool.call"],
+        ["BaseToolAsyncAdapter.acall", "BaseToolAsyncAdapter.call", "MyTool.__call__"],
+    ],
+)
+def test_extract_tools_called_from_trace_counts_delegated_llama_index_call_once(span_names):
+    def call_tool(names, inputs):
+        with mlflow.start_span(
+            name=names[0], span_type=SpanType.TOOL, attributes={"name": "get_weather"}
+        ) as span:
+            span.set_inputs(inputs)
+            if names[1:]:
+                call_tool(names[1:], inputs)
+
+    with mlflow.start_span(name="root") as root_span:
+        call_tool(span_names, {"kwargs": {"location": "Paris"}})
+        call_tool(span_names, {"kwargs": {"location": "Tokyo"}})
+
+    trace = mlflow.get_trace(root_span.trace_id)
+
+    assert [(call.name, call.arguments) for call in extract_tools_called_from_trace(trace)] == [
+        ("get_weather", {"location": "Paris"}),
+        ("get_weather", {"location": "Tokyo"}),
+    ]
+
+
+def test_extract_tools_called_from_trace_keeps_nested_llama_index_call_to_other_tool():
+    with mlflow.start_span(name="root") as root_span:
+        with mlflow.start_span(
+            name="FunctionTool.call", span_type=SpanType.TOOL, attributes={"name": "plan_trip"}
+        ):
+            with mlflow.start_span(
+                name="FunctionTool.call",
+                span_type=SpanType.TOOL,
+                attributes={"name": "get_weather"},
+            ):
+                pass
+
+    trace = mlflow.get_trace(root_span.trace_id)
+
+    assert [call.name for call in extract_tools_called_from_trace(trace)] == [
+        "plan_trip",
+        "get_weather",
+    ]
 
 
 def test_resolve_conversation_from_session():
@@ -1606,12 +2137,7 @@ def test_extract_available_tools_llm_fallback_triggered_when_no_tools_found(monk
         )
     ]
 
-    mock_llm_fallback_called = []
-
-    def mock_llm_fallback(trace_arg, model_arg):
-        mock_llm_fallback_called.append({"trace": trace_arg, "model": model_arg})
-        return mock_tools
-
+    mock_llm_fallback = mock.Mock(return_value=mock_tools)
     monkeypatch.setattr(
         "mlflow.genai.utils.trace_utils._try_extract_available_tools_with_llm",
         mock_llm_fallback,
@@ -1619,9 +2145,7 @@ def test_extract_available_tools_llm_fallback_triggered_when_no_tools_found(monk
 
     extracted_tools = extract_available_tools_from_trace(trace, model="openai:/gpt-4")
 
-    assert len(mock_llm_fallback_called) == 1
-    assert mock_llm_fallback_called[0]["trace"] == trace
-    assert mock_llm_fallback_called[0]["model"] == "openai:/gpt-4"
+    mock_llm_fallback.assert_called_once_with(trace, "openai:/gpt-4", inference_params=None)
     assert len(extracted_tools) == 1
     assert extracted_tools[0].model_dump(exclude_none=True) == {
         "type": "function",
@@ -1680,6 +2204,22 @@ def test_should_keep_trace_deletes_non_input_traces_after_eval_start():
     assert result is False
 
 
+def test_should_keep_trace_keeps_untagged_run_traces_when_requested():
+    trace_info = create_test_trace_info(
+        trace_id="tr-extra-456",
+        request_time=2000,
+    )
+    trace = Trace(info=trace_info, data=TraceData(spans=[]))
+
+    result = _should_keep_trace(
+        trace,
+        eval_start_time=1000,
+        input_trace_ids={"tr-input-123"},
+        keep_untagged_run_traces=True,
+    )
+    assert result is True
+
+
 def test_clean_up_extra_traces_preserves_input_traces():
     experiment_id = mlflow.set_experiment("test_experiment").experiment_id
 
@@ -1704,6 +2244,24 @@ def test_clean_up_extra_traces_preserves_input_traces():
     remaining_trace_ids = {t.info.trace_id for t in remaining_traces}
     assert trace1.info.trace_id in remaining_trace_ids
     assert trace2.info.trace_id in remaining_trace_ids
+
+
+def test_clean_up_extra_traces_keeps_untagged_run_traces_when_requested():
+    experiment_id = mlflow.set_experiment("cleanup_keep_untagged").experiment_id
+    with mlflow.start_span(name="untagged_run_trace") as span:
+        span.set_inputs({"question": "test"})
+        span.set_outputs({"answer": "answer"})
+    trace = mlflow.get_trace(span.trace_id)
+
+    clean_up_extra_traces(
+        [trace],
+        eval_start_time=0,
+        experiment_id=experiment_id,
+        keep_untagged_run_traces=True,
+    )
+
+    remaining_traces = get_traces()
+    assert {t.info.trace_id for t in remaining_traces} == {trace.info.trace_id}
 
 
 def test_clean_up_extra_traces_uses_correct_experiment_id():
@@ -1751,3 +2309,53 @@ def test_evaluate_with_trace_column_preserves_traces():
     remaining_traces = get_traces()
     remaining_trace_ids = {t.info.trace_id for t in remaining_traces}
     assert original_trace_id in remaining_trace_ids
+
+
+@pytest.mark.parametrize(
+    ("assessments", "expected"),
+    [
+        (
+            [
+                {"assessment_name": "a", "feedback": {"value": False}},
+                {"assessment_name": "a", "expectation": {"value": True}},
+            ],
+            {"a/value": False},
+        ),
+        (
+            [
+                {"assessment_name": "a", "expectation": {"value": True}},
+                {"assessment_name": "a", "feedback": {"value": False}},
+            ],
+            {"a/value": False},
+        ),
+        (
+            [
+                {"assessment_name": "a", "expectation": {"value": "first"}},
+                {"assessment_name": "a", "expectation": {"value": "last"}},
+            ],
+            {"a/value": "last"},
+        ),
+    ],
+)
+def test_get_assessment_values_same_name_precedence(assessments, expected):
+    assert _get_assessment_values(assessments, run_id="run") == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        # Lists, dicts and ints are carried as a JSON string in `serialized_value`
+        ["fact 1", "fact 2"],
+        [],
+        {"city": "Paris", "ids": [1, 2]},
+        42,
+        "text",
+        0.5,
+        True,
+    ],
+)
+def test_get_assessment_values_reads_expectation_value(value):
+    expectation = Expectation(name="expected", value=value)
+    assert _get_assessment_values([expectation.to_dictionary()], run_id="run") == {
+        "expected/value": value
+    }

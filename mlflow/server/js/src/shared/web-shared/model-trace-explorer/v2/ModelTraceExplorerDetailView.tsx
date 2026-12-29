@@ -1,34 +1,33 @@
 import { Global } from '@emotion/react';
-import { clamp, values, isString } from 'lodash';
+import { clamp, isString } from 'lodash';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
-import { useDesignSystemTheme } from '@databricks/design-system';
+import { TableSkeleton, useDesignSystemTheme } from '@databricks/design-system';
+import { FormattedMessage } from 'react-intl';
 import { useResizeObserver } from '../../hooks/useResizeObserver';
 import { ResizableBox } from 'react-resizable';
 
 import type { ModelTrace, ModelTraceSpanNode } from './ModelTrace.types';
 import type { ModelTraceExplorerTab as SharedModelTraceExplorerTab } from '../ModelTrace.types';
-import { getIconTypeForSpan } from './ModelTraceExplorer.utils';
+import { getIconTypeForSpan, getModelTraceTimelineRange } from './ModelTraceExplorer.utils';
 import { ModelTraceExplorerIcon } from './ModelTraceExplorerIcon';
 import { useModelTraceExplorerContext } from './ModelTraceExplorerContext';
 import type { ModelTraceExplorerResizablePaneRef } from './ModelTraceExplorerResizablePane';
 import ModelTraceExplorerResizablePane from './ModelTraceExplorerResizablePane';
 import ModelTraceExplorerSearchBox from './ModelTraceExplorerSearchBox';
+import type { SelectedSpanRequest } from './ModelTraceExplorerViewStateContext';
 import { useModelTraceExplorerViewState } from './ModelTraceExplorerViewStateContext';
 import { useModelTraceSearch } from '../hooks/useModelTraceSearch';
 import { ModelTraceExplorerRightPaneTabs, RIGHT_PANE_MIN_WIDTH } from './right-pane/ModelTraceExplorerRightPaneTabs';
 import { TimelineTree } from './timeline-tree/TimelineTree';
-import {
-  DEFAULT_EXPAND_DEPTH,
-  getModelTraceSpanNodeDepth,
-  getTimelineTreeNodesMap,
-  SPAN_INDENT_WIDTH,
-} from './timeline-tree/TimelineTree.utils';
+import { getMaxModelTraceSpanNodeDepth, SPAN_INDENT_WIDTH } from './timeline-tree/TimelineTree.utils';
 import { DEFAULT_WORKFLOW_LAYOUT_CONFIG, EXPANDED_WORKFLOW_LAYOUT_CONFIG } from '../graph-view/GraphView.types';
+import type { WorkflowLayout } from '../graph-view/GraphView.types';
 import { computeWorkflowPathToRoot } from '../graph-view/GraphView.utils';
 import { computeWorkflowLayout } from '../graph-view/GraphView.workflow';
 import { GraphViewSpanNavigator } from '../graph-view/GraphViewSpanNavigator';
 import { useGraphTreeLinkedState } from '../graph-view/useGraphTreeLinkedState';
+import { shouldEnableNewEvalRunsUi } from '../../../../common/utils/FeatureUtils';
 
 const GraphViewWorkflowCanvas = React.lazy(() =>
   import('../graph-view/GraphViewWorkflowCanvas').then((m) => ({
@@ -47,7 +46,12 @@ const GRAPH_MIN_HEIGHT = 120;
 const TREE_MIN_HEIGHT = 200;
 // Default ratio of vertical space allocated to the graph canvas (below the tree).
 // Kept small so the span tree remains the primary view.
-const DEFAULT_GRAPH_HEIGHT_RATIO = 0.25;
+const LEGACY_DEFAULT_GRAPH_HEIGHT_RATIO = 0.25;
+// With the new eval runs UI, the graph opens near half-height so it is usable on load without a
+// manual resize, while the tree above it stays above TREE_MIN_HEIGHT.
+const NEW_UI_DEFAULT_GRAPH_HEIGHT_RATIO = 0.45;
+const getDefaultGraphHeightRatio = () =>
+  shouldEnableNewEvalRunsUi() ? NEW_UI_DEFAULT_GRAPH_HEIGHT_RATIO : LEGACY_DEFAULT_GRAPH_HEIGHT_RATIO;
 // Expanded ratio when the user clicks the expand button on the graph.
 const EXPANDED_GRAPH_HEIGHT_RATIO = 0.75;
 // Ratio of the container width the left pane occupies when graph is fully expanded.
@@ -81,23 +85,30 @@ const ResizeHandle = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLD
 );
 
 const GRAPH_NAVIGATOR_HEIGHT = 36;
+const EMPTY_WORKFLOW_LAYOUT: WorkflowLayout = { nodes: [], edges: [], width: 0, height: 0 };
 
 export const ModelTraceExplorerDetailView = ({
   modelTraceInfo,
   className,
   selectedSpanId: _selectedSpanId,
+  isSpanContentLoading,
   onSelectSpan,
   enableGraphView = true,
+  showSpanTree = true,
+  onShowSpanTreeChange,
 }: {
   modelTraceInfo: ModelTrace['info'];
   className?: string;
   selectedSpanId?: string;
+  isSpanContentLoading?: (spanId: string) => boolean;
   onSelectSpan?: (selectedSpanId?: string) => void;
   /**
    * When `false`, the graph canvas and toggle button are suppressed entirely.
    * Defaults to `true` to preserve existing behavior.
    */
   enableGraphView?: boolean;
+  showSpanTree?: boolean;
+  onShowSpanTreeChange?: (showSpanTree: boolean) => void;
 }): JSX.Element => {
   const { theme } = useDesignSystemTheme();
   const paneRef = useRef<ModelTraceExplorerResizablePaneRef>(null);
@@ -119,7 +130,7 @@ export const ModelTraceExplorerDetailView = ({
   // When containerHeight is not yet available (first render before ResizeObserver fires),
   // we fall back to a pure CSS flex layout so the graph always occupies the same
   // proportional space regardless of timing.
-  const graphHeightRatio = useRef(DEFAULT_GRAPH_HEIGHT_RATIO);
+  const graphHeightRatio = useRef(getDefaultGraphHeightRatio());
   const containerHeight = outerSize?.height ?? 0;
   const hasContainerMeasurement = containerHeight > 0;
   const maxGraphHeight = Math.max(GRAPH_MIN_HEIGHT, containerHeight - TREE_MIN_HEIGHT - GRAPH_NAVIGATOR_HEIGHT);
@@ -139,12 +150,35 @@ export const ModelTraceExplorerDetailView = ({
     topLevelNodes,
     selectedNode: viewStateSelectedNode,
     setSelectedNode: setViewStateSelectedNode,
+    spanEvidenceMatch,
+    spanEvidenceSelection,
+    setSelectedNodeAndTab,
+    comparisonNodeMap,
   } = useModelTraceExplorerViewState();
 
   const activeLayoutConfig = isGraphExpanded ? EXPANDED_WORKFLOW_LAYOUT_CONFIG : DEFAULT_WORKFLOW_LAYOUT_CONFIG;
+  // Every root span produces a graph node, so availability does not require laying it out.
+  const graphAvailable = enableGraphView && Boolean(rootNode);
+  const hasGraph = showGraph && graphAvailable;
   const workflowLayout = useMemo(
-    () => computeWorkflowLayout(rootNode, activeLayoutConfig),
-    [rootNode, activeLayoutConfig],
+    () => (hasGraph ? computeWorkflowLayout(rootNode, activeLayoutConfig) : EMPTY_WORKFLOW_LAYOUT),
+    [hasGraph, rootNode, activeLayoutConfig],
+  );
+
+  // URL updates must not change the search selection callback and restart the active match.
+  const onSelectSpanRef = useRef(onSelectSpan);
+  useLayoutEffect(() => {
+    onSelectSpanRef.current = onSelectSpan;
+  }, [onSelectSpan]);
+
+  const onSelectNode = useCallback(
+    (node?: ModelTraceSpanNode) => {
+      setViewStateSelectedNode(node);
+      if (isString(node?.key)) {
+        onSelectSpanRef.current?.(node.key);
+      }
+    },
+    [setViewStateSelectedNode],
   );
 
   const {
@@ -155,6 +189,8 @@ export const ModelTraceExplorerDetailView = ({
     expandedKeys,
     setExpandedKeys,
     treeContainerRef,
+    revealSpanInTree,
+    focusSpanInTree,
     handleSelectWorkflowNode,
     handleNavigateSpan,
     selectedNode,
@@ -162,7 +198,7 @@ export const ModelTraceExplorerDetailView = ({
   } = useGraphTreeLinkedState({
     workflowNodes: workflowLayout.nodes,
     selectedNode: viewStateSelectedNode,
-    setSelectedNode: setViewStateSelectedNode,
+    setSelectedNode: onSelectNode,
     topLevelNodes,
   });
 
@@ -171,14 +207,11 @@ export const ModelTraceExplorerDetailView = ({
   // bridge them here. The shared tab union carries a separate chat tab that v2 renders as content.
   const setSearchSelectedNodeAndTab = useCallback(
     (node: ModelTraceSpanNode, tab: SharedModelTraceExplorerTab) => {
-      setSelectedNode(node);
-      setActiveTab(tab === 'chat' ? 'content' : tab);
+      setSelectedNodeAndTab(node, tab === 'chat' ? 'content' : tab);
+      if (isString(node.key)) onSelectSpanRef.current?.(node.key);
     },
-    [setSelectedNode, setActiveTab],
+    [setSelectedNodeAndTab],
   );
-
-  const graphAvailable = enableGraphView && Boolean(rootNode) && workflowLayout.nodes.length > 0;
-  const hasGraph = showGraph && graphAvailable;
 
   const onSizeRatioChange = useCallback(
     (ratio: number) => {
@@ -194,7 +227,7 @@ export const ModelTraceExplorerDetailView = ({
     // Reset graph height ratio to default when toggling on,
     // so the graph always opens at the same proportional size
     if (newShowGraph) {
-      graphHeightRatio.current = DEFAULT_GRAPH_HEIGHT_RATIO;
+      graphHeightRatio.current = getDefaultGraphHeightRatio();
     }
 
     // If graph was expanded, restore pane width to pre-expand state
@@ -220,7 +253,7 @@ export const ModelTraceExplorerDetailView = ({
       const next = !prev;
 
       // Update vertical ratio
-      graphHeightRatio.current = next ? EXPANDED_GRAPH_HEIGHT_RATIO : DEFAULT_GRAPH_HEIGHT_RATIO;
+      graphHeightRatio.current = next ? EXPANDED_GRAPH_HEIGHT_RATIO : getDefaultGraphHeightRatio();
 
       // Update horizontal pane width
       const containerWidth = paneRef.current?.getContainerWidth();
@@ -260,7 +293,9 @@ export const ModelTraceExplorerDetailView = ({
         graphHeightRatio.current = size.height / containerHeight;
         // Sync the expanded state with the actual ratio so the button icon
         // reflects the current size after a manual drag.
-        setIsGraphExpanded(graphHeightRatio.current >= (DEFAULT_GRAPH_HEIGHT_RATIO + EXPANDED_GRAPH_HEIGHT_RATIO) / 2);
+        setIsGraphExpanded(
+          graphHeightRatio.current >= (getDefaultGraphHeightRatio() + EXPANDED_GRAPH_HEIGHT_RATIO) / 2,
+        );
       }
     },
     [containerHeight],
@@ -288,6 +323,7 @@ export const ModelTraceExplorerDetailView = ({
   const {
     matchData,
     searchFilter,
+    searchQuery,
     setSearchFilter,
     spanFilterState,
     setSpanFilterState,
@@ -297,11 +333,15 @@ export const ModelTraceExplorerDetailView = ({
   } = useModelTraceSearch({
     treeNodes: topLevelNodes,
     selectedNode,
-    setSelectedNode,
+    setSelectedNode: setViewStateSelectedNode,
     setSelectedNodeAndTab: setSearchSelectedNodeAndTab,
     setExpandedKeys,
     modelTraceInfo,
+    comparisonNodeMap,
   });
+  const evidenceFallback = searchFilter ? undefined : spanEvidenceMatch;
+  const displayedSearchFilter = evidenceFallback?.searchFilter ?? searchFilter;
+  const displayedActiveMatch = evidenceFallback?.match ?? matchData.match;
 
   useEffect(() => {
     if (!isSearchVisible) {
@@ -309,48 +349,35 @@ export const ModelTraceExplorerDetailView = ({
     }
   }, [isSearchVisible, setSearchFilter]);
 
-  const onSelectNode = useCallback(
-    (node?: ModelTraceSpanNode) => {
-      setSelectedNode(node);
-      if (isString(node?.key)) {
-        onSelectSpan?.(node.key);
-      }
-    },
-    [onSelectSpan, setSelectedNode],
-  );
+  const lastRevealedRequest = useRef<SelectedSpanRequest>();
+  useEffect(() => {
+    if (showSpanTree && spanEvidenceSelection && lastRevealedRequest.current !== spanEvidenceSelection.request) {
+      lastRevealedRequest.current = spanEvidenceSelection.request;
+      revealSpanInTree(spanEvidenceSelection.span);
+    }
+  }, [showSpanTree, spanEvidenceSelection, revealSpanInTree]);
 
   const handleSelectLinkedSpan = useCallback(
     (spanId: string) => {
       const linkedSpan = nodeMap[spanId];
       if (linkedSpan) {
-        onSelectNode(linkedSpan);
+        focusSpanInTree(linkedSpan);
       }
     },
-    [nodeMap, onSelectNode],
+    [nodeMap, focusSpanInTree],
   );
-
-  useLayoutEffect(() => {
-    const list = values(getTimelineTreeNodesMap(filteredTreeNodes, DEFAULT_EXPAND_DEPTH)).map((node) => node.key);
-    setExpandedKeys(new Set(list));
-  }, [filteredTreeNodes, setExpandedKeys]);
 
   const leftPaneMinWidth = useMemo(() => {
     const minWidthForSpans =
-      Math.max(...filteredTreeNodes.map(getModelTraceSpanNodeDepth)) * SPAN_INDENT_WIDTH +
+      getMaxModelTraceSpanNodeDepth(filteredTreeNodes) * SPAN_INDENT_WIDTH +
       LEFT_PANE_MIN_WIDTH_LARGE_SPACINGS * theme.spacing.lg;
     return Math.max(LEFT_PANE_HEADER_MIN_WIDTH_PX, minWidthForSpans);
   }, [filteredTreeNodes, theme.spacing.lg]);
 
-  const { traceStartTime, traceEndTime } = useMemo(() => {
-    if (!topLevelNodes || topLevelNodes.length === 0) {
-      return { traceStartTime: 0, traceEndTime: 0 };
-    }
-
-    const traceStartTime = Math.min(...topLevelNodes.map((node) => node.start));
-    const traceEndTime = Math.max(...topLevelNodes.map((node) => node.end));
-
-    return { traceStartTime, traceEndTime };
-  }, [topLevelNodes]);
+  const { traceStartTime, traceEndTime } = useMemo(
+    () => getModelTraceTimelineRange(topLevelNodes, comparisonNodeMap),
+    [topLevelNodes, comparisonNodeMap],
+  );
 
   const graphCanvasContent = hasGraph ? (
     <div
@@ -379,6 +406,52 @@ export const ModelTraceExplorerDetailView = ({
     </div>
   ) : null;
 
+  if (!showSpanTree) {
+    return (
+      <div
+        css={{
+          display: 'flex',
+          flexDirection: 'column',
+          flex: 1,
+          minHeight: 0,
+        }}
+        className={className}
+      >
+        {isSearchVisible && (
+          <div
+            css={{
+              display: 'flex',
+              alignItems: 'center',
+              flexShrink: 0,
+              borderBottom: `1px solid ${theme.colors.border}`,
+              backgroundColor: theme.colors.backgroundPrimary,
+              padding: `${theme.spacing.sm}px ${theme.spacing.md}px`,
+            }}
+          >
+            <ModelTraceExplorerSearchBox
+              searchFilter={searchQuery}
+              setSearchFilter={setSearchFilter}
+              matchData={matchData}
+              handleNextSearchMatch={handleNextSearchMatch}
+              handlePreviousSearchMatch={handlePreviousSearchMatch}
+            />
+          </div>
+        )}
+        <ModelTraceExplorerRightPaneTabs
+          activeSpan={selectedNode}
+          modelTraceInfo={modelTraceInfo}
+          searchFilter={displayedSearchFilter}
+          activeMatch={displayedActiveMatch}
+          activeTab={activeTab}
+          setActiveTab={setActiveTab}
+          onSelectSpan={handleSelectLinkedSpan}
+          showSpanTree={showSpanTree}
+          onShowSpanTreeChange={onShowSpanTreeChange}
+        />
+      </div>
+    );
+  }
+
   return (
     <div
       css={{
@@ -401,7 +474,7 @@ export const ModelTraceExplorerDetailView = ({
           }}
         >
           <ModelTraceExplorerSearchBox
-            searchFilter={searchFilter}
+            searchFilter={searchQuery}
             setSearchFilter={setSearchFilter}
             matchData={matchData}
             handleNextSearchMatch={handleNextSearchMatch}
@@ -452,6 +525,7 @@ export const ModelTraceExplorerDetailView = ({
             >
               <TimelineTree
                 rootNodes={filteredTreeNodes}
+                isLoadingSpanContent={Boolean(isSpanContentLoading)}
                 selectedNode={selectedNode}
                 traceStartTime={traceStartTime}
                 traceEndTime={traceEndTime}
@@ -517,15 +591,29 @@ export const ModelTraceExplorerDetailView = ({
         }
         leftMinWidth={leftPaneMinWidth}
         rightChild={
-          <ModelTraceExplorerRightPaneTabs
-            activeSpan={selectedNode}
-            modelTraceInfo={modelTraceInfo}
-            searchFilter={searchFilter}
-            activeMatch={matchData.match}
-            activeTab={activeTab}
-            setActiveTab={setActiveTab}
-            onSelectSpan={handleSelectLinkedSpan}
-          />
+          isSpanContentLoading?.(String(selectedNode?.key ?? '')) ? (
+            <div css={{ padding: theme.spacing.md }}>
+              <div role="status" css={{ color: theme.colors.textSecondary, marginBottom: theme.spacing.md }}>
+                <FormattedMessage
+                  defaultMessage="Loading span details…"
+                  description="Trace explorer status while the selected span's details are loading"
+                />
+              </div>
+              <TableSkeleton lines={8} />
+            </div>
+          ) : (
+            <ModelTraceExplorerRightPaneTabs
+              activeSpan={selectedNode}
+              modelTraceInfo={modelTraceInfo}
+              searchFilter={displayedSearchFilter}
+              activeMatch={displayedActiveMatch}
+              activeTab={activeTab}
+              setActiveTab={setActiveTab}
+              onSelectSpan={handleSelectLinkedSpan}
+              showSpanTree={showSpanTree}
+              onShowSpanTreeChange={onShowSpanTreeChange}
+            />
+          )
         }
         rightMinWidth={RIGHT_PANE_MIN_WIDTH}
       />

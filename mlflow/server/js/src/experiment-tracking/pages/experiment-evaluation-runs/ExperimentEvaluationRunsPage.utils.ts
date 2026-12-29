@@ -1,8 +1,11 @@
+import { shouldEnableNewEvalRunsUi } from '../../../common/utils/FeatureUtils';
 import type { RunEntity, RunEntityWithChildren } from '../../types';
 import type { RunsGroupByConfig } from '../../components/experiment-page/utils/experimentPage.group-row-utils';
 import type { RunGroupByGroupingValue } from '../../components/experiment-page/utils/experimentPage.row-types';
 import { RunGroupingMode } from '../../components/experiment-page/utils/experimentPage.row-types';
 import { getParentRunTagName } from '../../actions';
+import { getDisplayedEvalRunDatasetInput } from '../eval-run-details/datasetLineage';
+import { getEvalRunLineageGroupValue } from '../eval-run-details/evalRunLineage';
 
 export type ExperimentEvaluationRunsGroupData = {
   groupKey: string;
@@ -28,16 +31,16 @@ const getGroupValues = (run: RunEntity, groupBy: RunsGroupByConfig): RunGroupByG
 
   for (const groupByKey of groupByKeys) {
     switch (groupByKey.mode) {
-      case RunGroupingMode.Dataset:
+      case RunGroupingMode.Dataset: {
+        const inputs = run.inputs?.datasetInputs;
+        const datasetInput = shouldEnableNewEvalRunsUi() ? getDisplayedEvalRunDatasetInput(inputs) : inputs?.[0];
         values.push({
           mode: RunGroupingMode.Dataset,
           groupByData: 'dataset',
-          // in genai evaluate, it's not possible to have multiple dataset inputs,
-          // so we can just use the first one. however, this logic will need
-          // to be updated if we support multiple dataset inputs in the future
-          value: run.inputs?.datasetInputs?.[0]?.dataset?.digest ?? null,
+          value: datasetInput?.dataset?.digest ?? null,
         });
         break;
+      }
       case RunGroupingMode.Param:
         const param = run.data?.params?.find((p) => p.key === groupByKey.groupByData);
         values.push({
@@ -47,11 +50,12 @@ const getGroupValues = (run: RunEntity, groupBy: RunsGroupByConfig): RunGroupByG
         });
         break;
       case RunGroupingMode.Tag:
-        const tag = run.data?.tags?.find((t) => t.key === groupByKey.groupByData);
+        const getTag = (key: string) => run.data?.tags?.find((t) => t.key === key)?.value;
+        const lineageValue = getEvalRunLineageGroupValue(groupByKey.groupByData, getTag);
         values.push({
           mode: RunGroupingMode.Tag,
           groupByData: groupByKey.groupByData,
-          value: tag?.value ?? null,
+          value: lineageValue !== undefined ? lineageValue : (getTag(groupByKey.groupByData) ?? null),
         });
         break;
       default:

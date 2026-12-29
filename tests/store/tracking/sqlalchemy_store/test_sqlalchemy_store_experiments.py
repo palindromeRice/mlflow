@@ -348,12 +348,36 @@ def test_search_experiments_filter_by_attribute(store: SqlAlchemyStore):
     assert [e.name for e in experiments] == ["a"]
     experiments = store.search_experiments(filter_string="attribute.`name` != 'a'")
     assert [e.name for e in experiments] == ["Abc", "ab", "Default"]
+    experiments = store.search_experiments(filter_string="attributes.name = 'a'")
+    assert [e.name for e in experiments] == ["a"]
     experiments = store.search_experiments(filter_string="name LIKE 'a%'")
     assert [e.name for e in experiments] == ["ab", "a"]
     experiments = store.search_experiments(filter_string="name ILIKE 'a%'")
     assert [e.name for e in experiments] == ["Abc", "ab", "a"]
     experiments = store.search_experiments(filter_string="name ILIKE 'a%' AND name ILIKE '%b'")
     assert [e.name for e in experiments] == ["ab"]
+
+
+@pytest.mark.parametrize(
+    ("filter_string", "expected"),
+    [
+        ("name like 'a%'", ["ab", "a"]),
+        ("name ilike 'a%'", ["Abc", "ab", "a"]),
+        ("tag.key like 'val%'", ["a"]),
+        ("tag.key ilike 'VAL%'", ["a"]),
+        ("tag.key is null", ["Abc", "ab", "Default"]),
+    ],
+)
+def test_search_experiments_filter_with_lowercase_comparator(
+    store: SqlAlchemyStore, filter_string, expected
+):
+    _create_experiments(store, ["a", "ab", "Abc"])
+    store.set_experiment_tag(
+        store.get_experiment_by_name("a").experiment_id, ExperimentTag("key", "value")
+    )
+
+    experiments = store.search_experiments(filter_string=filter_string)
+    assert [e.name for e in experiments] == expected
 
 
 def test_search_experiments_filter_by_experiment_id_in(store: SqlAlchemyStore):
@@ -946,6 +970,26 @@ def test_create_experiments(store: SqlAlchemyStore):
         store.create_experiment(name="x" * (MAX_EXPERIMENT_NAME_LENGTH + 1))
 
 
+@pytest.mark.parametrize("name", [" ", "\t\n", "\u2003"])
+def test_experiment_name_cannot_be_whitespace(store: SqlAlchemyStore, name):
+    with pytest.raises(
+        MlflowException,
+        match="Invalid experiment name",
+        check=lambda e: e.error_code == ErrorCode.Name(INVALID_PARAMETER_VALUE),
+    ):
+        store.create_experiment(name)
+    assert len(store.search_experiments()) == 1
+
+    experiment_id = store.create_experiment(" valid name ")
+    with pytest.raises(
+        MlflowException,
+        match="Invalid experiment name",
+        check=lambda e: e.error_code == ErrorCode.Name(INVALID_PARAMETER_VALUE),
+    ):
+        store.rename_experiment(experiment_id, name)
+    assert store.get_experiment(experiment_id).name == " valid name "
+
+
 def test_create_experiment_with_tags_works_correctly(store: SqlAlchemyStore, workspaces_enabled):
     artifact_location = None if workspaces_enabled else "some location"
     experiment_id = store.create_experiment(
@@ -1029,6 +1073,20 @@ def test_rename_experiment(store: SqlAlchemyStore):
         store.rename_experiment(experiment_id, "x" * (MAX_EXPERIMENT_NAME_LENGTH + 1))
 
 
+@pytest.mark.parametrize("delete_holder", [False, True])
+def test_rename_experiment_to_existing_name(store: SqlAlchemyStore, delete_holder: bool):
+    holder_id = store.create_experiment("taken")
+    if delete_holder:
+        store.delete_experiment(holder_id)
+    experiment_id = store.create_experiment("other")
+
+    with pytest.raises(MlflowException, match=r"Experiment\(name=taken\) already exists") as e:
+        store.rename_experiment(experiment_id, "taken")
+
+    assert e.value.error_code == "RESOURCE_ALREADY_EXISTS"
+    assert store.get_experiment(experiment_id).name == "other"
+
+
 def test_restore_experiment(store: SqlAlchemyStore):
     experiment_id = _create_experiments(store, "helloexp")
     exp = store.get_experiment(experiment_id)
@@ -1047,6 +1105,56 @@ def test_restore_experiment(store: SqlAlchemyStore):
     assert restored.experiment_id == experiment_id
     assert restored.lifecycle_stage == entities.LifecycleStage.ACTIVE
     assert restored.last_update_time > deleted.last_update_time
+
+
+def test_delete_and_restore_experiment_updates_logged_models(store: SqlAlchemyStore):
+    experiment_id = _create_experiments(store, "exp")
+    model = store.create_logged_model(experiment_id=experiment_id)
+    deleted_model = store.create_logged_model(experiment_id=experiment_id)
+    store.delete_logged_model(deleted_model.model_id)
+    other_experiment_id = _create_experiments(store, "other")
+    other_model = store.create_logged_model(experiment_id=other_experiment_id)
+
+    store.delete_experiment(experiment_id)
+    assert store.search_logged_models(experiment_ids=[experiment_id]) == []
+    with pytest.raises(MlflowException, match="not found"):
+        store.get_logged_model(model.model_id)
+    assert store.get_logged_model(other_model.model_id).model_id == other_model.model_id
+
+    store.restore_experiment(experiment_id)
+    models = store.search_logged_models(experiment_ids=[experiment_id])
+    assert [m.model_id for m in models] == [model.model_id]
+    with pytest.raises(MlflowException, match="not found"):
+        store.get_logged_model(deleted_model.model_id)
+
+
+def test_restore_experiment_restores_logged_model_updated_after_deletion(
+    store: SqlAlchemyStore,
+):
+    experiment_id = _create_experiments(store, "exp")
+    model = store.create_logged_model(experiment_id=experiment_id)
+
+    store.delete_experiment(experiment_id)
+    time.sleep(0.01)
+    store.finalize_logged_model(model.model_id, LoggedModelStatus.READY)
+    store.restore_experiment(experiment_id)
+
+    models = store.search_logged_models(experiment_ids=[experiment_id])
+    assert [m.model_id for m in models] == [model.model_id]
+
+
+def test_get_logged_models_in_experiments(store: SqlAlchemyStore):
+    experiment_id = _create_experiments(store, "exp")
+    model = store.create_logged_model(experiment_id=experiment_id)
+    deleted_model = store.create_logged_model(experiment_id=experiment_id)
+    store.delete_logged_model(deleted_model.model_id)
+    other_experiment_id = _create_experiments(store, "other")
+    store.create_logged_model(experiment_id=other_experiment_id)
+
+    assert sorted(store._get_logged_models_in_experiments([experiment_id])) == sorted([
+        model.model_id,
+        deleted_model.model_id,
+    ])
 
 
 def _assert_create_experiment_appends_to_artifact_uri_path_correctly(

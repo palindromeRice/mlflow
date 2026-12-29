@@ -2,6 +2,8 @@ import base64
 import datetime
 import importlib
 import json
+import logging
+import math
 import os
 from collections import defaultdict
 from copy import deepcopy
@@ -10,6 +12,7 @@ from json import JSONEncoder
 from typing import Any
 
 import pydantic
+from google.protobuf import json_format
 from google.protobuf.descriptor import FieldDescriptor
 from google.protobuf.duration_pb2 import Duration
 from google.protobuf.json_format import MessageToDict, ParseDict
@@ -27,6 +30,9 @@ _PROTOBUF_INT64_FIELDS = [
 ]
 
 from mlflow.protos.databricks_pb2 import BAD_REQUEST
+
+_logger = logging.getLogger(__name__)
+_USE_INT64_NUMBER_JSON_PRINTER = True
 
 
 def _mark_int64_fields_for_proto_maps(proto_map, value_field_type):
@@ -109,21 +115,84 @@ def _merge_json_dicts(from_dict, to_dict):
     return to_dict
 
 
+class _Int64NumberJsonPrinter(json_format._Printer):
+    _convert_int64_to_number = True
+
+    def _RegularMessageToJsonObject(self, message, js):
+        js = super()._RegularMessageToJsonObject(message, js)
+        if self._convert_int64_to_number and message.DESCRIPTOR.extension_ranges:
+            for field, _ in message.ListFields():
+                # Older protobuf versions use unbracketed keys for repeated extensions,
+                # allowing the original merge to convert their int64 fields.
+                if field.is_extension and field.name in js:
+                    return _merge_json_dicts(_mark_int64_fields(message), js)
+        return js
+
+    def _FieldToJsonObject(self, field, value):
+        if field.is_extension:
+            # Extension conversion depends on the JSON key used by the protobuf version.
+            convert_int64_to_number = self._convert_int64_to_number
+            self._convert_int64_to_number = False
+            try:
+                return super()._FieldToJsonObject(field, value)
+            finally:
+                self._convert_int64_to_number = convert_int64_to_number
+
+        # Wrappers retained ProtoJSON's string encoding in the previous path.
+        if (
+            self._convert_int64_to_number
+            and field.type in _PROTOBUF_INT64_FIELDS
+            and field.containing_type.file.name != "google/protobuf/wrappers.proto"
+        ):
+            return int(value)
+        return super()._FieldToJsonObject(field, value)
+
+    def _AnyMessageToJsonObject(self, message):
+        # Keep packed Any messages in ProtoJSON's standard int64 representation.
+        convert_int64_to_number = self._convert_int64_to_number
+        self._convert_int64_to_number = False
+        try:
+            return super()._AnyMessageToJsonObject(message)
+        finally:
+            self._convert_int64_to_number = convert_int64_to_number
+
+
+def message_to_dict(message):
+    """Return the same JSON object as the MLflow REST API, including numeric int64 fields."""
+    global _USE_INT64_NUMBER_JSON_PRINTER
+
+    if _USE_INT64_NUMBER_JSON_PRINTER:
+        try:
+            return _Int64NumberJsonPrinter(preserving_proto_field_name=True)._MessageToJsonObject(
+                message
+            )
+        except Exception:
+            _USE_INT64_NUMBER_JSON_PRINTER = False
+            _logger.exception(
+                "Optimized protobuf JSON serialization failed. Switching to public protobuf "
+                "APIs for subsequent calls."
+            )
+
+    # Retain the original two-pass conversion if protobuf's private printer API changes.
+    json_dict = MessageToDict(message, preserving_proto_field_name=True)
+    return _merge_json_dicts(_mark_int64_fields(message), json_dict)
+
+
 def message_to_json(
     message,
     *,
     pretty: bool = True,
     convert_int64_to_number: bool = True,
 ):
-    """Converts a message to JSON, using snake_case for field names."""
+    """Converts a message to JSON, using snake_case for field names.
 
-    # Google's MessageToDict API converts int64 proto fields to JSON strings.
-    # For more info, see https://github.com/protocolbuffers/protobuf/issues/2954
-    json_dict = MessageToDict(message, preserving_proto_field_name=True)
-    if convert_int64_to_number:
-        # Preserve MLflow's existing JSON representation of int64 fields as numbers.
-        # Integer keys in proto maps remain strings because JSON requires string keys.
-        json_dict = _merge_json_dicts(_mark_int64_fields(message), json_dict)
+    If the optimized private protobuf printer fails, subsequent calls use public APIs.
+    """
+    json_dict = (
+        message_to_dict(message)
+        if convert_int64_to_number
+        else MessageToDict(message, preserving_proto_field_name=True)
+    )
 
     if pretty:
         return json.dumps(json_dict, indent=2)
@@ -273,7 +342,83 @@ class MlflowFailedTypeConversion(MlflowInvalidInputException):
         )
 
 
-def cast_df_types_according_to_schema(pdf, schema):
+def _parse_boolean(value):
+    # Accept the same values as `read_csv` with a bool dtype: true/false in any case, and numeric 1
+    # and 0, such as `1` or `0.0`
+    number = value
+    if isinstance(value, str):
+        if value.lower() == "true":
+            return True
+        if value.lower() == "false":
+            return False
+        try:
+            number = float(value)
+        except ValueError:
+            number = None
+    if number in (0, 1):
+        return bool(number)
+    raise ValueError(f"Invalid boolean value {value!r}")
+
+
+def _cast_boolean_column(column):
+    if column.dtype == bool:
+        return column
+    values = column.map(_parse_boolean, na_action="ignore").astype(object)
+    # `astype(bool)` turns None into False and NaN into True. Keep missing values for schema
+    # enforcement.
+    return values if values.isna().any() else values.astype(bool)
+
+
+def _validate_numeric_cast(source, result):
+    """
+    Check that casting the array `source` to the array `result` didn't truncate, wrap, or overflow
+    a value. Rounding to the nearest float is allowed, since JSON has no float32 type.
+    """
+    import numpy as np
+
+    if result.dtype.kind == "f":
+        infinite = np.isinf(result)
+        changed = np.zeros_like(infinite)
+        # Strings such as "1e400" overflow even float64, so check that the text says infinity
+        changed[infinite] = [
+            "inf" not in x.lower() if isinstance(x, str) else not math.isinf(x)
+            for x in source[infinite].tolist()
+        ]
+    elif result.dtype.kind == "i":
+        info = np.iinfo(result.dtype)
+        if source.dtype.kind in ("b", "i", "u"):
+            changed = (source < info.min) | (source > info.max)
+        else:
+            # Python compares ints and floats exactly. Parse strings too, since numpy 1.x wraps
+            # out-of-range ones.
+            changed = np.array(
+                [
+                    (int(x) if isinstance(x, str) else x) != y
+                    for x, y in zip(source.ravel().tolist(), result.ravel().tolist())
+                ],
+                dtype=bool,
+            ).reshape(source.shape)
+    else:
+        return
+    if changed.any():
+        value = source[changed].tolist()[0]
+        raise ValueError(f"Can not safely convert {value!r} to {result.dtype}")
+
+
+def cast_df_types_according_to_schema(pdf, schema, build_object_df=None):
+    """
+    Cast the columns of `pdf` to the types in `schema`.
+
+    Args:
+        pdf: DataFrame to cast in place.
+        schema: MLflow schema.
+        build_object_df: Function that builds `pdf` with object columns holding the original JSON
+            values. pandas infers float64 for a column that mixes integers and floats, which rounds
+            large integers.
+
+    Returns:
+        pandas.DataFrame.
+    """
     import numpy as np
     import pandas as pd
 
@@ -289,6 +434,7 @@ def cast_df_types_according_to_schema(pdf, schema):
         n = min(len(schema.input_types()), len(pdf.columns))
         dtype_list = zip(pdf.columns[:n], schema.input_types()[:n])
     required_input_names = set(schema.required_input_names())
+    object_df = None
 
     for col_name, col_type_spec in dtype_list:
         if isinstance(col_type_spec, DataType):
@@ -326,6 +472,18 @@ def cast_df_types_according_to_schema(pdf, schema):
                     )
                 elif isinstance(col_type_spec, AnyType):
                     pass
+                elif (
+                    not required
+                    and schema.has_input_names()
+                    and col_type_spec in (DataType.integer, DataType.long)
+                    and pdf[col_name].dtype == np.float64
+                    and pdf[col_name].hasnans
+                ):
+                    # NumPy integer dtypes cannot hold NaN. Keep the floats so schema
+                    # enforcement can validate the non-missing values before prediction.
+                    continue
+                elif col_type_spec == DataType.boolean:
+                    pdf[col_name] = _cast_boolean_column(pdf[col_name])
                 elif isinstance(col_type_spec, DataType) and col_type_spec == DataType.datetime:
                     parsed = pd.to_datetime(pdf[col_name])
                     # pandas 3 parses to microseconds by default, but `DataType.datetime` is
@@ -345,7 +503,17 @@ def cast_df_types_according_to_schema(pdf, schema):
                         or (isinstance(col_type, np.dtype) and col_type.kind == "U")
                     ) and isinstance(pdf[col_name].dtype, pd.StringDtype):
                         continue
-                    pdf[col_name] = pdf[col_name].astype(col_type)
+                    source = pdf[col_name]
+                    if build_object_df and col_type_spec in (DataType.integer, DataType.long):
+                        values = source.to_numpy()
+                        if values.dtype == np.float64 and not np.isnan(values).any():
+                            if object_df is None:
+                                object_df = build_object_df()
+                            source = object_df[col_name]
+                    casted = source.astype(col_type)
+                    if isinstance(col_type_spec, DataType):
+                        _validate_numeric_cast(source.to_numpy(), casted.to_numpy())
+                    pdf[col_name] = casted
             except Exception as ex:
                 raise MlflowFailedTypeConversion(col_name, col_type, ex)
     return pdf
@@ -374,8 +542,9 @@ def dataframe_from_parsed_json(decoded_input, pandas_orient, schema=None):
             raise MlflowInvalidInputException(
                 f"Dataframe records format must be a list of records. Got {typemessage}."
             )
+        build_df = partial(pd.DataFrame, data=decoded_input)
         try:
-            pdf = pd.DataFrame(data=decoded_input)
+            pdf = build_df()
         except Exception as ex:
             raise MlflowInvalidInputException(
                 f"Provided dataframe_records field is not a valid dataframe representation in "
@@ -398,19 +567,21 @@ def dataframe_from_parsed_json(decoded_input, pandas_orient, schema=None):
                 f"Dataframe split format must have 'data' field and optionally 'columns' "
                 f"and 'index' fields. Got {keys}.'"
             )
+        build_df = partial(
+            pd.DataFrame,
+            index=decoded_input.get("index"),
+            columns=decoded_input.get("columns"),
+            data=decoded_input["data"],
+        )
         try:
-            pdf = pd.DataFrame(
-                index=decoded_input.get("index"),
-                columns=decoded_input.get("columns"),
-                data=decoded_input["data"],
-            )
+            pdf = build_df()
         except Exception as ex:
             raise MlflowInvalidInputException(
                 f"Provided dataframe_split field is not a valid dataframe representation in "
                 f"'split' format. Error: '{ex}'"
             )
     if schema is not None:
-        pdf = cast_df_types_according_to_schema(pdf, schema)
+        pdf = cast_df_types_according_to_schema(pdf, schema, partial(build_df, dtype=object))
     return pdf
 
 
@@ -481,11 +652,45 @@ def convert_data_type(data, spec):
             return np.array(data, dtype=spec.type)
         if isinstance(spec, ColSpec):
             if isinstance(spec.type, DataType):
-                return (
-                    np.array(data, spec.type.to_numpy())
-                    if isinstance(data, (list, np.ndarray))
-                    else np.array([data], spec.type.to_numpy())[0]
-                )
+                # numpy turns None into False for booleans and into "None" for strings and
+                # bytes. Keep missing values as is and let schema enforcement handle them.
+                if spec.type in (DataType.boolean, DataType.string, DataType.binary):
+                    if data is None:
+                        return None
+                    if isinstance(data, list) and any(x is None for x in data):
+                        if all(np.isscalar(x) for x in data if x is not None):
+                            return np.array(
+                                [x if x is None else convert_data_type(x, spec) for x in data],
+                                dtype=object,
+                            )
+                values = data if isinstance(data, (list, np.ndarray)) else [data]
+                result = np.array(values, spec.type.to_numpy())
+                if spec.type not in (
+                    DataType.boolean,
+                    DataType.integer,
+                    DataType.long,
+                    DataType.float,
+                    DataType.double,
+                ):
+                    return result if values is data else result[0]
+                # `parse_instances_data` converts one cell at a time, so check plain numbers without
+                # building another array
+                if isinstance(data, (int, float)):
+                    value = result[0].item()
+                    is_safe = math.isfinite(value) if result.dtype.kind == "f" else value == data
+                    if is_safe:
+                        return result[0]
+                source = np.asarray(values)
+                if source.dtype.kind not in ("b", "i", "u", result.dtype.kind):
+                    # numpy turns mixed values such as `[1.5, "2"]` into strings, and rounds large
+                    # integers in lists such as `[2**63 - 1, 1.0]` to floats
+                    source = np.array(values, dtype=object)
+                if spec.type == DataType.boolean and source.dtype != bool:
+                    parsed = [_parse_boolean(x) for x in source.ravel().tolist()]
+                    result = np.array(parsed, dtype=bool).reshape(source.shape)
+                else:
+                    _validate_numeric_cast(source, result)
+                return result if values is data else result[0]
             elif isinstance(spec.type, Array):
                 # convert to numpy array for backwards compatibility
                 return np.array(_enforce_array(data, spec.type, required=spec.required))
@@ -712,7 +917,7 @@ def dump_input_data(data, inputs_key="inputs", params: dict[str, Any] | None = N
     if isinstance(data, pd.DataFrame):
         post_data = {"dataframe_split": data.to_dict(orient="split")}
     elif isinstance(data, dict):
-        post_data = {inputs_key: {k: get_jsonable_input(k, v) for k, v in data}}
+        post_data = {inputs_key: {k: get_jsonable_input(k, v) for k, v in data.items()}}
     elif isinstance(data, np.ndarray):
         post_data = {inputs_key: data.tolist()}
     elif isinstance(data, list):

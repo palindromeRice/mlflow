@@ -11,7 +11,7 @@ import { shouldUseTracesV4API } from '@databricks/web-shared/genai-traces-table'
 import { shouldEnableBatchedTokenMetricQueries } from '../../../../common/utils/FeatureUtils';
 import { useSqlWarehouseContextSafe } from '../../experiment-page-tabs/SqlWarehouseContext';
 
-const TRACE_METRICS_QUERY_KEY = 'traceMetrics';
+export const TRACE_METRICS_QUERY_KEY = 'traceMetrics';
 
 /**
  * Query aggregated trace metrics for experiments
@@ -71,8 +71,11 @@ interface UseTraceMetricsQueryParams {
   filters?: string[];
   /** Optional: Dimensions to group metrics by (e.g. `assessment_name`) */
   dimensions?: string[];
+  maxResults?: number;
   /** Optional: Whether the query is enabled. Defaults to true. */
   enabled?: boolean;
+  /** Optional: Poll while the query has no metric values. */
+  refetchIntervalWhileEmptyMs?: number;
 }
 
 export function useTraceMetricsQuery({
@@ -86,7 +89,9 @@ export function useTraceMetricsQuery({
   timeIntervalSeconds,
   filters,
   dimensions,
+  maxResults,
   enabled = true,
+  refetchIntervalWhileEmptyMs,
 }: UseTraceMetricsQueryParams) {
   const useV4 = shouldUseTracesV4API();
   const sqlWarehouseContext = useSqlWarehouseContextSafe();
@@ -111,6 +116,7 @@ export function useTraceMetricsQuery({
     end_time_ms: endTimeMs,
     filters,
     dimensions,
+    max_results: maxResults,
   };
 
   // V4 backend requires start_time_ms, end_time_ms, and sql_warehouse_id; disable queries that omit them.
@@ -134,6 +140,7 @@ export function useTraceMetricsQuery({
       filters,
       dimensions,
       sqlWarehouseId,
+      maxResults,
     ],
     queryFn: async () => {
       if (useV4) {
@@ -142,6 +149,15 @@ export function useTraceMetricsQuery({
       return queryTraceMetrics(queryParams);
     },
     enabled: queryEnabled,
+    refetchInterval: (queryData: QueryTraceMetricsResponse | undefined) => {
+      if (!refetchIntervalWhileEmptyMs) {
+        return false;
+      }
+      const hasMetricValues = queryData?.data_points?.some((dataPoint) =>
+        Object.values(dataPoint.values ?? {}).some((value) => value > 0),
+      );
+      return hasMetricValues ? false : refetchIntervalWhileEmptyMs;
+    },
     refetchOnWindowFocus: false,
   });
 

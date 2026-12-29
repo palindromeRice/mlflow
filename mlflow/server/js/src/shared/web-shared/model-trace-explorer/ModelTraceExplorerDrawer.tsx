@@ -42,6 +42,8 @@ export interface ModelTraceExplorerDrawerProps {
   isLoading?: boolean;
   experimentId?: string;
   traceInfo?: ModelTraceInfoV3;
+  /** Replaces the redesigned drawer's "Trace" title and id, e.g. for a session. Unused by this drawer. */
+  headerTitle?: React.ReactNode;
 }
 
 export const ModelTraceExplorerDrawer = ({
@@ -59,6 +61,7 @@ export const ModelTraceExplorerDrawer = ({
   const { theme } = useDesignSystemTheme();
   const { isLocalServer, openPanel } = useAssistant();
   const [showDatasetModal, setShowDatasetModal] = useState(false);
+  const [isReviewQueueDialogOpen, setIsReviewQueueDialogOpen] = useState(false);
   const [showCopiedNotification, setShowCopiedNotification] = useState(false);
   const [showCopyError, setShowCopyError] = useState(false);
   const {
@@ -103,6 +106,9 @@ export const ModelTraceExplorerDrawer = ({
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
+      if (showDatasetModal || isReviewQueueDialogOpen) {
+        return;
+      }
       if (e.target instanceof HTMLElement) {
         if (e.target.role === 'tab') {
           return;
@@ -120,7 +126,14 @@ export const ModelTraceExplorerDrawer = ({
         selectNextEval();
       }
     },
-    [isPreviousAvailable, isNextAvailable, selectPreviousEval, selectNextEval],
+    [
+      isPreviousAvailable,
+      isNextAvailable,
+      selectPreviousEval,
+      selectNextEval,
+      showDatasetModal,
+      isReviewQueueDialogOpen,
+    ],
   );
 
   useEffect(() => {
@@ -140,6 +153,7 @@ export const ModelTraceExplorerDrawer = ({
       ? React.createElement(renderAddToReviewQueueDropdown, {
           selectedTraceInfos: traceInfo ? [traceInfo] : [],
           experimentId: experimentId ?? '',
+          onDialogOpenChange: setIsReviewQueueDialogOpen,
           onOpenChange: (open: boolean) => {
             if (open && !hasSeenFlagGuidance) {
               handleDismissFlagGuidance();
@@ -208,7 +222,7 @@ export const ModelTraceExplorerDrawer = ({
                 icon={<PlusIcon />}
               >
                 <FormattedMessage
-                  defaultMessage="Add to dataset"
+                  defaultMessage="Add to evaluation datasets"
                   description="Button text for adding a trace to a dataset"
                 />
               </Button>

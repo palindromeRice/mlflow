@@ -1,7 +1,9 @@
 import ast
 import base64
+import copy
 import json
 import logging
+from dataclasses import dataclass
 from functools import cached_property
 from typing import Any, NoReturn, Union
 
@@ -13,6 +15,7 @@ from opentelemetry.sdk.trace import Event as OTelEvent
 from opentelemetry.sdk.trace import ReadableSpan as OTelReadableSpan
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 from opentelemetry.trace import Span as OTelSpan
+from opentelemetry.trace import SpanKind as OTelSpanKind
 from opentelemetry.trace import Status as OTelStatus
 from opentelemetry.trace import StatusCode as OTelStatusCode
 
@@ -23,8 +26,14 @@ from mlflow.entities.span_log_level import SpanLogLevel
 from mlflow.entities.span_status import SpanStatus, SpanStatusCode
 from mlflow.exceptions import MlflowException
 from mlflow.protos.databricks_pb2 import INVALID_PARAMETER_VALUE
-from mlflow.tracing.attachments import Attachment
-from mlflow.tracing.constant import TRACE_REQUEST_ID_PREFIX, SpanAttributeKey
+from mlflow.tracing.attachments import _ATTACHMENT_REF_RE, Attachment, _volume_full_name
+from mlflow.tracing.constant import (
+    MAX_CHARS_IN_TRACE_INFO_METADATA,
+    TRACE_ID_V4_PREFIX,
+    TRACE_REQUEST_ID_PREFIX,
+    SpanAttributeKey,
+    TraceMetadataKey,
+)
 from mlflow.tracing.utils import (
     build_otel_context,
     construct_trace_id_v4,
@@ -48,6 +57,36 @@ from mlflow.tracing.utils.processor import apply_span_processors
 
 _logger = logging.getLogger(__name__)
 
+# Inline base64 counts toward the trace ingest limit of 10 MiB per request. Capping each span's
+# inline media at 4 MiB of raw bytes (about 5.3 MiB as base64) leaves room in a request for the
+# rest of the span, and the store splits each batch of spans into requests that fit.
+_UC_INLINE_MEDIA_BUDGET_BYTES = 4 * 1024 * 1024
+_uc_inline_media_budget_warning_logged = False
+_referenced_volume_name_warning_logged = False
+_volume_file_reference_warning_logged = False
+
+
+@dataclass
+class _InlineMediaBudget:
+    remaining_bytes: int
+    used_bytes: int = 0
+    kept_count: int = 0
+    dropped_count: int = 0
+
+
+# Document formats accepted by the Bedrock Converse API.
+_BEDROCK_DOCUMENT_CONTENT_TYPES = {
+    "pdf": "application/pdf",
+    "csv": "text/csv",
+    "doc": "application/msword",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xls": "application/vnd.ms-excel",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "html": "text/html",
+    "txt": "text/plain",
+    "md": "text/markdown",
+}
+
 
 def _normalize_link_trace_id(link_trace_id: str, source_trace_id: str | None) -> str | None:
     if not isinstance(link_trace_id, str):
@@ -57,6 +96,36 @@ def _normalize_link_trace_id(link_trace_id: str, source_trace_id: str | None) ->
     if link_location:
         return link_trace_id if link_location == source_location else None
     return construct_trace_id_v4(source_location, trace_id) if source_location else link_trace_id
+
+
+def _otel_proto_kind_to_sdk_kind(proto_kind: int) -> OTelSpanKind:
+    # OTLP span kinds are the SDK span kinds plus one, with 0 reserved for SPAN_KIND_UNSPECIFIED.
+    # Unspecified and unknown values fall back to INTERNAL, the SDK default.
+    try:
+        return OTelSpanKind(proto_kind - 1)
+    except ValueError:
+        return OTelSpanKind.INTERNAL
+
+
+def _sdk_kind_to_otel_proto_kind(kind: OTelSpanKind) -> int:
+    return kind.value + 1
+
+
+def _dump_otlp_attribute_value(value: Any) -> str:
+    # MLflow clients JSON-encode attribute values before export, so a string received over OTLP
+    # that holds a JSON str/dict/list is already in its stored form: keep it verbatim rather than
+    # encoding it a second time. Everything else is encoded, including strings holding a JSON
+    # primitive such as "1" or "true", so that they stay strings.
+    # A raw string from a third-party OTel client that happens to be JSON (e.g. '{"a": 1}') is
+    # kept verbatim too, so it is stored as a structured value. This is intended: the chat UI
+    # relies on it.
+    if isinstance(value, str):
+        try:
+            if isinstance(json.loads(value), (str, dict, list)):
+                return value
+        except json.JSONDecodeError:
+            pass
+    return dump_span_attribute_value(value)
 
 
 def _link_from_otel_link(otel_link, source_trace_id: str | None) -> Link:
@@ -365,6 +434,7 @@ class Span:
             if self._span.parent
             else None,
             "name": self.name,
+            "kind": OTelProtoSpan.SpanKind.Name(_sdk_kind_to_otel_proto_kind(self._span.kind)),
             "start_time_unix_nano": self.start_time_ns,
             "end_time_unix_nano": self.end_time_ns,
             "events": [
@@ -385,6 +455,22 @@ class Span:
             "attributes": dict(self._span.attributes),
             "links": [link.to_dict() for link in self.links],
         }
+
+    def __reduce__(self):
+        return (_reconstruct_span, (self.to_dict(), self._attachments))
+
+    def __copy__(self) -> "Span":
+        # Shallow copies keep sharing the underlying OTel span, as they did
+        # before the copy protocol was defined.
+        new_span = type(self).__new__(type(self))
+        new_span.__dict__.update(self.__dict__)
+        return new_span
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "Span":
+        new_span = Span.from_dict(copy.deepcopy(self.to_dict(), memo))
+        new_span._attachments = copy.deepcopy(self._attachments, memo)
+        memo[id(self)] = new_span
+        return new_span
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Span":
@@ -432,10 +518,20 @@ class Span:
             end_time_ns = data.get("end_time_unix_nano")
             end_time_ns = int(end_time_ns) if end_time_ns else None
 
+            # Spans stored before the kind was serialized, and spans logged by the TypeScript
+            # SDK, have no "kind" key.
+            kind_name = data.get("kind")
+            kind = (
+                _otel_proto_kind_to_sdk_kind(OTelProtoSpan.SpanKind.Value(kind_name))
+                if kind_name
+                else OTelSpanKind.INTERNAL
+            )
+
             otel_span = OTelReadableSpan(
                 name=data["name"],
                 context=build_otel_context(otel_trace_id, span_id),
                 parent=build_otel_context(otel_trace_id, parent_id) if parent_id else None,
+                kind=kind,
                 start_time=int(data["start_time_unix_nano"]),
                 end_time=end_time_ns,
                 attributes=data["attributes"],
@@ -512,6 +608,7 @@ class Span:
         *,
         preserve_request_id: bool = False,
         resource: OTelProtoResource | None = None,
+        keep_json_string_attributes: bool = False,
     ) -> "Span":
         """
         Create a Span from an OpenTelemetry protobuf span.
@@ -521,6 +618,12 @@ class Span:
         ingest does not trust a client-sent request ID. Set ``preserve_request_id=True`` only for
         trusted internal round-trip flows, such as archived trace payload deserialization, where
         the stored MLflow request ID must be preserved exactly if present.
+
+        Set ``keep_json_string_attributes=True`` for spans received over OTLP: a string attribute
+        that already holds a JSON string, object, or array is kept as-is instead of being
+        JSON-encoded again, because MLflow clients JSON-encode attribute values before export.
+        Any other value is JSON-encoded, including a string holding a JSON primitive such as
+        ``"1"`` or ``"true"``, so that it stays a string.
         """
         # Validate required fields - empty bytes indicate missing trace_id or span_id
         if not otel_proto_span.trace_id:
@@ -542,8 +645,11 @@ class Span:
         else:
             status_code = OTelStatusCode.UNSET
 
+        dump_attribute_value = (
+            _dump_otlp_attribute_value if keep_json_string_attributes else dump_span_attribute_value
+        )
         serialized_attributes = {
-            attr.key: dump_span_attribute_value(_decode_otel_proto_anyvalue(attr.value))
+            attr.key: dump_attribute_value(_decode_otel_proto_anyvalue(attr.value))
             for attr in otel_proto_span.attributes
         }
         mlflow_trace_id = (
@@ -577,6 +683,7 @@ class Span:
             name=otel_proto_span.name,
             context=build_otel_context(trace_id, span_id),
             parent=build_otel_context(trace_id, parent_id) if parent_id else None,
+            kind=_otel_proto_kind_to_sdk_kind(otel_proto_span.kind),
             start_time=otel_proto_span.start_time_unix_nano,
             end_time=otel_proto_span.end_time_unix_nano,
             # we need to dump the attribute value to be consistent with span.set_attribute behavior
@@ -603,10 +710,16 @@ class Span:
         span._links = links
         return span
 
-    def to_otel_proto(self) -> OTelProtoSpan:
+    def to_otel_proto(self, *, serialize_strings: bool = False) -> OTelProtoSpan:
         """
         Convert to OpenTelemetry protobuf span format for OTLP export.
         This is an internal method used by the REST store for logging spans.
+
+        Args:
+            serialize_strings: If True, send string attributes in their serialized form, as the
+                OTel exporter does, so that the receiving server (which strips the extra encoding
+                layer from OTLP spans) does not parse a JSON-looking string into a dict or list.
+                Leave False for a round trip through `Span.from_otel_proto`.
 
         Returns:
             An OpenTelemetry protobuf Span message.
@@ -616,6 +729,7 @@ class Span:
         otel_span.span_id = bytes.fromhex(self.span_id)
 
         otel_span.name = self.name
+        otel_span.kind = _sdk_kind_to_otel_proto_kind(self._span.kind)
         otel_span.start_time_unix_nano = self.start_time_ns
         if self.end_time_ns:
             otel_span.end_time_unix_nano = self.end_time_ns
@@ -628,6 +742,8 @@ class Span:
         for key, value in self.attributes.items():
             attr = otel_span.attributes.add()
             attr.key = key
+            if serialize_strings and isinstance(value, str):
+                value = self._span.attributes[key]
             _set_otel_proto_anyvalue(attr.value, value)
 
         for event in self.events:
@@ -636,13 +752,21 @@ class Span:
 
         # Convert links to OTLP proto format
         for link in self.links:
-            proto_link = otel_span.links.add()
             # Convert MLflow trace ID (tr-xxx or trace:/loc/xxx) back to OTel bytes
             link_trace_id_hex = parse_trace_id_v4(link.trace_id)[1].removeprefix(
                 TRACE_REQUEST_ID_PREFIX
             )
-            proto_link.trace_id = decode_id(link_trace_id_hex).to_bytes(16, "big")
-            proto_link.span_id = decode_id(link.span_id).to_bytes(8, "big")
+            link_trace_id = decode_id(link_trace_id_hex)
+            link_span_id = decode_id(link.span_id)
+            # Some producers (e.g. Claude Code detailed beta tracing) emit IDs wider than the
+            # 16-byte trace / 8-byte span IDs OTLP allows. Drop such links rather than failing
+            # the whole trace.
+            if link_trace_id.bit_length() > 128 or link_span_id.bit_length() > 64:
+                _logger.debug("Skipping link with out-of-range IDs on span '%s'.", self.name)
+                continue
+            proto_link = otel_span.links.add()
+            proto_link.trace_id = link_trace_id.to_bytes(16, "big")
+            proto_link.span_id = link_span_id.to_bytes(8, "big")
 
             # Add link attributes
             if link.attributes:
@@ -666,6 +790,72 @@ def _encode_trace_id_to_byte(trace_id: int) -> bytes:
 
 def _encode_bytes_to_base64(bytes: bytes) -> str:
     return base64.b64encode(bytes).decode("utf-8")
+
+
+def _decode_media_bytes(data: str) -> bytes | None:
+    """
+    Decode media written in a span as base64, or as the Python repr of `bytes` (b'...'). Raw bytes
+    passed to an SDK, such as boto3 or the Gemini SDK, are recorded in their repr form.
+    """
+    if data.startswith(("b'", 'b"')):
+        try:
+            parsed = ast.literal_eval(data)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, bytes):
+            return parsed
+    try:
+        return base64.b64decode(data, validate=True)
+    except Exception:
+        return None
+
+
+def _warn_volume_file_reference_outside_uc():
+    global _volume_file_reference_warning_logged
+
+    if _volume_file_reference_warning_logged:
+        return
+    _volume_file_reference_warning_logged = True
+    _logger.warning(
+        "References to Unity Catalog Volume files (Attachment.from_uc_volume) are for traces "
+        "stored in Unity Catalog. The reference is kept in the span, but readers of this trace "
+        "may not be able to load the file."
+    )
+
+
+def _warn_referenced_volume_name_too_long(volume: str):
+    global _referenced_volume_name_warning_logged
+
+    if _referenced_volume_name_warning_logged:
+        return
+    _referenced_volume_name_warning_logged = True
+    max_length = MAX_CHARS_IN_TRACE_INFO_METADATA - len(TraceMetadataKey.REFERENCED_VOLUME_PREFIX)
+    _logger.warning(
+        f"The Unity Catalog Volume {volume} isn't recorded in the trace metadata because its full "
+        f"name is longer than {max_length} characters, so readers of the trace aren't granted "
+        "access to it automatically."
+    )
+
+
+def _find_referenced_volumes(serialized: str) -> set[str]:
+    """
+    Return the full names of the Unity Catalog Volumes that ``mlflow-attachment://`` references
+    in a serialized attribute point to. References are found anywhere in the text, the same way
+    readers such as ``get_span_image`` find them, so a reference inside a longer string or a dict
+    key counts too.
+    """
+    volumes = set()
+    for ref in _ATTACHMENT_REF_RE.findall(serialized):
+        if (parsed := Attachment.parse_ref(ref)) and parsed["volume_path"]:
+            if volume := _volume_full_name(parsed["volume_path"]):
+                volumes.add(volume)
+    return volumes
+
+
+def _format_size(num_bytes: int) -> str:
+    if num_bytes < 1024 * 1024:
+        return f"{round(num_bytes / 1024, 1):g} KiB"
+    return f"{round(num_bytes / (1024 * 1024), 1):g} MiB"
 
 
 def _decode_id_from_byte(trace_or_span_id_b64: str) -> int:
@@ -714,6 +904,12 @@ class LiveSpan(Span):
 
         self._span = otel_span
         self._attachments: dict[str, Attachment] = {}
+        # Unity Catalog traces only: inline media per attribute key (inputs, outputs), and the
+        # budget being applied while one of them is processed.
+        self._inline_media: dict[str, _InlineMediaBudget] = {}
+        self._active_inline_media_budget: _InlineMediaBudget | None = None
+        # Unity Catalog Volumes that references in each attribute key (inputs, outputs) point to.
+        self._referenced_volumes: dict[str, set[str]] = {}
         self._attributes = _SpanAttributesRegistry(otel_span)
         self._attributes.set(SpanAttributeKey.REQUEST_ID, trace_id)
         self._attributes.set(SpanAttributeKey.SPAN_TYPE, span_type)
@@ -727,6 +923,18 @@ class LiveSpan(Span):
         # and logs. As spans are logged, we incrementally add numeric suffixes (_1, _2, etc.) to
         # make each span uniquely identifiable within its trace
         self._original_name = otel_span.name
+
+    def __reduce__(self) -> NoReturn:
+        raise TypeError(
+            f"'{type(self).__name__}' cannot be pickled while active. "
+            "Call `span.to_immutable_span()` to serialize finished span data."
+        )
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> NoReturn:
+        raise TypeError(
+            f"'{type(self).__name__}' cannot be deepcopied while active. "
+            "Call `span.to_immutable_span()` to copy finished span data."
+        )
 
     def set_span_type(self, span_type: str):
         """Set the type of the span."""
@@ -752,22 +960,168 @@ class LiveSpan(Span):
 
     def set_inputs(self, inputs: Any):
         """Set the input values to the span."""
-        extract_base64 = self._should_extract_base64()
-        inputs = self._extract_attachments(inputs, extract_base64)
-        self.set_attribute(SpanAttributeKey.INPUTS, inputs)
-        # Second pass on the serialized form handles framework objects
-        # (e.g., Pydantic models, LangChain BaseMessage) that only become
-        # plain dicts after JSON serialization by set_attribute.
-        if extract_base64:
-            self._extract_attachments_from_serialized(SpanAttributeKey.INPUTS)
+        self._set_inputs_or_outputs(SpanAttributeKey.INPUTS, inputs)
 
     def set_outputs(self, outputs: Any):
         """Set the output values to the span."""
-        extract_base64 = self._should_extract_base64()
-        outputs = self._extract_attachments(outputs, extract_base64)
-        self.set_attribute(SpanAttributeKey.OUTPUTS, outputs)
-        if extract_base64:
-            self._extract_attachments_from_serialized(SpanAttributeKey.OUTPUTS)
+        self._set_inputs_or_outputs(SpanAttributeKey.OUTPUTS, outputs)
+
+    def _set_inputs_or_outputs(self, attr_key: str, value: Any):
+        from mlflow.environment_variables import MLFLOW_TRACE_EXTRACT_ATTACHMENTS
+
+        extract_base64 = MLFLOW_TRACE_EXTRACT_ATTACHMENTS.get()
+        if self._is_uc_trace():
+            # Unity Catalog traces have nowhere to upload attachments yet, so their media stays
+            # inline. Only explicit Attachment objects are converted here; the budget pass then
+            # finds every media item once, in the serialized form.
+            value = self._extract_attachments(value, extract_base64=False)
+            self.set_attribute(attr_key, value)
+            if extract_base64:
+                self._apply_uc_inline_media_budget(attr_key)
+        else:
+            value = self._extract_attachments(value, extract_base64)
+            self.set_attribute(attr_key, value)
+            # Second pass on the serialized form handles framework objects
+            # (e.g., Pydantic models, LangChain BaseMessage) that only become
+            # plain dicts after JSON serialization by set_attribute.
+            if extract_base64:
+                self._extract_attachments_from_serialized(attr_key)
+        self._update_referenced_volumes(attr_key)
+
+    def _update_referenced_volumes(self, attr_key: str):
+        """Record the Unity Catalog Volumes that references in the attribute point to."""
+        from mlflow.tracing.trace_manager import InMemoryTraceManager
+
+        if not self._is_recording():
+            return
+        serialized = self._span.attributes.get(attr_key)
+        # Cheap check on the serialized text first, so values without Volume references aren't
+        # scanned.
+        if isinstance(serialized, str) and "volume_path=" in serialized:
+            volumes = _find_referenced_volumes(serialized)
+        else:
+            volumes = set()
+        if not volumes and attr_key not in self._referenced_volumes:
+            return
+        # Spans combine every span's references under the trace manager's lock, so this span's
+        # are replaced under it too, never leaving a moment where they're missing.
+        with InMemoryTraceManager.get_instance().get_trace(self.trace_id):
+            previous = self._referenced_volumes.get(attr_key, set())
+            if volumes:
+                self._referenced_volumes[attr_key] = volumes
+            else:
+                self._referenced_volumes.pop(attr_key, None)
+            if volumes != previous:
+                self._update_trace_referenced_volumes()
+
+    def _update_trace_referenced_volumes(self):
+        from mlflow.tracing.trace_manager import InMemoryTraceManager
+
+        with InMemoryTraceManager.get_instance().get_trace(self.trace_id) as trace:
+            if trace is None:
+                return
+            # A Volume stays listed while any span of the trace still references it.
+            other_spans = (span for span in trace.span_dict.values() if span is not self)
+            volumes = set()
+            for span in (self, *other_spans):
+                for span_volumes in getattr(span, "_referenced_volumes", {}).values():
+                    volumes |= span_volumes
+            metadata = trace.info.trace_metadata
+            keys = {TraceMetadataKey.REFERENCED_VOLUME_PREFIX + volume for volume in volumes}
+            for key in [
+                k for k in metadata if k.startswith(TraceMetadataKey.REFERENCED_VOLUME_PREFIX)
+            ]:
+                if key not in keys:
+                    del metadata[key]
+            for key in keys:
+                if len(key) <= MAX_CHARS_IN_TRACE_INFO_METADATA:
+                    metadata[key] = "1"
+                else:
+                    _warn_referenced_volume_name_too_long(
+                        key.removeprefix(TraceMetadataKey.REFERENCED_VOLUME_PREFIX)
+                    )
+
+    def _apply_uc_inline_media_budget(self, attr_key: str):
+        """Keep a Unity Catalog span's inline media within the span's inline media budget.
+
+        Items are kept in order while they fit in what's left of the budget; each one that
+        doesn't fit is replaced with a placeholder, and later items are still considered.
+        Inputs and outputs share one budget per span.
+        """
+        if not self._is_recording():
+            return
+        previous = self._inline_media.pop(attr_key, None)
+        used_by_others = sum(media.used_bytes for media in self._inline_media.values())
+        budget = _InlineMediaBudget(
+            remaining_bytes=max(_UC_INLINE_MEDIA_BUDGET_BYTES - used_by_others, 0)
+        )
+        serialized = self._attributes.get(attr_key)
+        if serialized is not None:
+            self._active_inline_media_budget = budget
+            try:
+                processed = self._extract_attachments(serialized, extract_base64=True)
+            finally:
+                self._active_inline_media_budget = None
+            if processed != serialized:
+                self.set_attribute(attr_key, processed)
+        if budget.kept_count or budget.dropped_count:
+            self._inline_media[attr_key] = budget
+        self._update_trace_inline_media_counts(previous, budget)
+
+    def _keep_inline_within_budget(
+        self, attachment: Attachment, inline_value: str, budget: _InlineMediaBudget
+    ) -> str:
+        global _uc_inline_media_budget_warning_logged
+
+        size = len(attachment.content_bytes)
+        # The budget is in raw bytes, but what stays in the span is the inline text. Base64 text
+        # is about 4/3 of the raw size, so charging 3/4 of the text length matches the raw size;
+        # other encodings, such as the Gemini SDK's bytes repr, can be up to 4x the raw size.
+        charged = max(size, len(inline_value) * 3 // 4)
+        if charged <= budget.remaining_bytes:
+            budget.remaining_bytes -= charged
+            budget.used_bytes += charged
+            budget.kept_count += 1
+            return inline_value
+
+        budget.dropped_count += 1
+        if not _uc_inline_media_budget_warning_logged:
+            _uc_inline_media_budget_warning_logged = True
+            _logger.warning(
+                "Traces stored in Unity Catalog keep media inline as base64, up to "
+                f"{_format_size(_UC_INLINE_MEDIA_BUDGET_BYTES)} per span. Media that didn't fit "
+                "was replaced with a placeholder, so the span stays under the trace ingest "
+                "request size limit."
+            )
+        return (
+            f"[Attachment not stored: {attachment.content_type}, {_format_size(size)} doesn't "
+            f"fit in this span's {_format_size(_UC_INLINE_MEDIA_BUDGET_BYTES)} inline media "
+            "budget]"
+        )
+
+    def _update_trace_inline_media_counts(
+        self, previous: _InlineMediaBudget | None, current: _InlineMediaBudget
+    ):
+        from mlflow.tracing.trace_manager import InMemoryTraceManager
+
+        deltas = {
+            TraceMetadataKey.INLINE_MEDIA_COUNT: current.kept_count
+            - (previous.kept_count if previous else 0),
+            TraceMetadataKey.INLINE_MEDIA_DROPPED_COUNT: current.dropped_count
+            - (previous.dropped_count if previous else 0),
+        }
+        if not any(deltas.values()):
+            return
+        with InMemoryTraceManager.get_instance().get_trace(self.trace_id) as trace:
+            if trace is None:
+                return
+            metadata = trace.info.trace_metadata
+            for key, delta in deltas.items():
+                count = int(metadata.get(key, 0)) + delta
+                if count > 0:
+                    metadata[key] = str(count)
+                else:
+                    metadata.pop(key, None)
 
     def _extract_attachments_from_serialized(self, attr_key: str):
         """Re-extract attachments from the serialized attribute value.
@@ -809,12 +1163,39 @@ class LiveSpan(Span):
             return [self._extract_attachments(item, extract_base64) for item in value]
         return value
 
-    def _store_attachment(self, attachment: Attachment) -> str:
-        from mlflow.environment_variables import MLFLOW_TRACE_MAX_ATTACHMENT_SIZE
+    def _store_attachment(self, attachment: Attachment, inline_value: str | None = None) -> str:
+        """Store an attachment and return the value that replaces it in the span.
+
+        Args:
+            attachment: The media to store.
+            inline_value: How the media was written in the span, if it came from base64 found
+                there. Unity Catalog traces keep media inline, so this value is returned
+                unchanged when the media fits in the span's inline media budget. Spans exported
+                only to an OTLP endpoint return it unchanged too.
+        """
+        from mlflow.environment_variables import (
+            MLFLOW_TRACE_EXTRACT_ATTACHMENTS,
+            MLFLOW_TRACE_MAX_ATTACHMENT_SIZE,
+        )
+        from mlflow.tracing.provider import _exports_only_to_otlp
 
         if not self._is_recording():
             _logger.debug("Skipping attachment storage because the span is no longer recording.")
             return attachment.ref(self.trace_id)
+
+        if attachment.volume_path is not None:
+            # The file is already in a Volume, so the reference is all the span needs: there's
+            # nothing to upload, keep inline or check the size of.
+            if not self._is_uc_trace():
+                _warn_volume_file_reference_outside_uc()
+            return attachment.ref(self.trace_id)
+
+        # An OTLP-only export uploads no attachments, so a reference would point at nothing.
+        if _exports_only_to_otlp():
+            if inline_value is not None:
+                return inline_value
+            encoded = _encode_bytes_to_base64(attachment.content_bytes)
+            return f"data:{attachment.content_type};base64,{encoded}"
 
         max_size = MLFLOW_TRACE_MAX_ATTACHMENT_SIZE.get()
         if max_size is not None and max_size > 0 and len(attachment.content_bytes) > max_size:
@@ -826,15 +1207,31 @@ class LiveSpan(Span):
             _logger.warning(msg)
             self.record_exception(msg)
             return f"[Attachment too large: {size_bytes} bytes exceeds {max_size} bytes limit]"
+        budget = self._active_inline_media_budget
+        if budget is not None and inline_value is not None:
+            return self._keep_inline_within_budget(attachment, inline_value, budget)
+        if self._is_uc_trace():
+            # With extraction on, the budget pass that follows may still replace this attachment.
+            outcome = (
+                "is stored inline in the span as base64 if it fits in the span's "
+                f"{_format_size(_UC_INLINE_MEDIA_BUDGET_BYTES)} inline media budget"
+                if MLFLOW_TRACE_EXTRACT_ATTACHMENTS.get()
+                else "is kept inline in the span as base64"
+            )
+            _logger.warning(
+                "Traces stored in Unity Catalog can't store attachments yet, so the "
+                f"{attachment.content_type} attachment {outcome}."
+            )
+            encoded = _encode_bytes_to_base64(attachment.content_bytes)
+            return f"data:{attachment.content_type};base64,{encoded}"
         ref = attachment.ref(self.trace_id)
         self._attachments[attachment.id] = attachment
         return ref
 
-    @staticmethod
-    def _should_extract_base64() -> bool:
-        from mlflow.environment_variables import MLFLOW_TRACE_EXTRACT_ATTACHMENTS
-
-        return MLFLOW_TRACE_EXTRACT_ATTACHMENTS.get()
+    def _is_uc_trace(self) -> bool:
+        # Only Unity Catalog trace locations produce V4 trace IDs.
+        trace_id = self.trace_id
+        return isinstance(trace_id, str) and trace_id.startswith(TRACE_ID_V4_PREFIX)
 
     def _try_convert_data_uri(self, value: str) -> str | None:
         if not value.startswith("data:") or ";base64," not in value:
@@ -847,7 +1244,9 @@ class LiveSpan(Span):
             content_bytes = base64.b64decode(b64data, validate=True)
         except Exception:
             return None
-        return self._store_attachment(Attachment(content_type=mime, content_bytes=content_bytes))
+        return self._store_attachment(
+            Attachment(content_type=mime, content_bytes=content_bytes), inline_value=value
+        )
 
     def _try_convert_structured_content(self, value: dict[str, Any]) -> dict[str, Any] | str | None:
         # TODO: If this grows unwieldy, consider either (a) splitting into per-provider
@@ -868,25 +1267,30 @@ class LiveSpan(Span):
                     return None
                 content_type = "audio/mpeg" if fmt == "mp3" else f"audio/{fmt}"
                 ref = self._store_attachment(
-                    Attachment(content_type=content_type, content_bytes=content_bytes)
+                    Attachment(content_type=content_type, content_bytes=content_bytes),
+                    inline_value=data,
                 )
                 return {
                     **value,
                     "input_audio": {**audio, "data": ref},
                 }
 
-        # Anthropic image content part
-        if value.get("type") == "image" and isinstance(source := value.get("source"), dict):
+        # Anthropic image or document content part
+        if value.get("type") in ("image", "document") and isinstance(
+            source := value.get("source"), dict
+        ):
             if source.get("type") == "base64":
                 data = source.get("data")
-                media_type = source.get("media_type", "image/png")
+                default_media_type = "image/png" if value["type"] == "image" else "application/pdf"
+                media_type = source.get("media_type", default_media_type)
                 if isinstance(data, str) and data:
                     try:
                         content_bytes = base64.b64decode(data, validate=True)
                     except Exception:
                         return None
                     ref = self._store_attachment(
-                        Attachment(content_type=media_type, content_bytes=content_bytes)
+                        Attachment(content_type=media_type, content_bytes=content_bytes),
+                        inline_value=data,
                     )
                     return {
                         **value,
@@ -901,7 +1305,8 @@ class LiveSpan(Span):
             except Exception:
                 return None
             ref = self._store_attachment(
-                Attachment(content_type="image/png", content_bytes=content_bytes)
+                Attachment(content_type="image/png", content_bytes=content_bytes),
+                inline_value=b64,
             )
             return {**value, "b64_json": ref}
 
@@ -915,7 +1320,8 @@ class LiveSpan(Span):
                 except Exception:
                     return None
                 ref = self._store_attachment(
-                    Attachment(content_type="audio/wav", content_bytes=content_bytes)
+                    Attachment(content_type="audio/wav", content_bytes=content_bytes),
+                    inline_value=data,
                 )
                 return {
                     **value,
@@ -923,6 +1329,7 @@ class LiveSpan(Span):
                 }
 
         # Bedrock converse API: {"image": {"format": "png", "source": {"bytes": "<base64>"}}}
+        # Raw bytes passed to boto3 are recorded as their repr (b'...').
         if isinstance(image := value.get("image"), dict):
             source = image.get("source")
             if isinstance(source, dict):
@@ -931,16 +1338,40 @@ class LiveSpan(Span):
                 if isinstance(data, str) and data and not data.startswith("mlflow-attachment://"):
                     if not isinstance(fmt, str) or not fmt:
                         fmt = "png"
-                    try:
-                        content_bytes = base64.b64decode(data, validate=True)
-                    except Exception:
+                    if (content_bytes := _decode_media_bytes(data)) is None:
                         return None
                     ref = self._store_attachment(
-                        Attachment(content_type=f"image/{fmt}", content_bytes=content_bytes)
+                        Attachment(content_type=f"image/{fmt}", content_bytes=content_bytes),
+                        inline_value=data,
                     )
                     return {
                         **value,
                         "image": {**image, "source": {**source, "bytes": ref}},
+                    }
+
+        # Bedrock converse API: {"document": {"format": "pdf", "source": {"bytes": "<base64>"}}}
+        # Raw bytes passed to boto3 are recorded as their repr (b'...').
+        if isinstance(document := value.get("document"), dict):
+            source = document.get("source")
+            if isinstance(source, dict):
+                data = source.get("bytes")
+                fmt = document.get("format")
+                if isinstance(data, str) and data and not data.startswith("mlflow-attachment://"):
+                    content_type = (
+                        _BEDROCK_DOCUMENT_CONTENT_TYPES.get(fmt) if isinstance(fmt, str) else None
+                    )
+                    if (content_bytes := _decode_media_bytes(data)) is None:
+                        return None
+                    ref = self._store_attachment(
+                        Attachment(
+                            content_type=content_type or "application/octet-stream",
+                            content_bytes=content_bytes,
+                        ),
+                        inline_value=data,
+                    )
+                    return {
+                        **value,
+                        "document": {**document, "source": {**source, "bytes": ref}},
                     }
 
         # Google Gemini: {"inline_data": {"mime_type": "image/png", "data": "<base64>"}}
@@ -952,21 +1383,11 @@ class LiveSpan(Span):
             if isinstance(data, str) and data and not data.startswith("mlflow-attachment://"):
                 if not isinstance(mime_type, str) or not mime_type:
                     mime_type = "application/octet-stream"
-                content_bytes = None
-                if data.startswith(("b'", 'b"')):
-                    try:
-                        parsed = ast.literal_eval(data)
-                        if isinstance(parsed, bytes):
-                            content_bytes = parsed
-                    except Exception:
-                        pass
-                if content_bytes is None:
-                    try:
-                        content_bytes = base64.b64decode(data, validate=True)
-                    except Exception:
-                        return None
+                if (content_bytes := _decode_media_bytes(data)) is None:
+                    return None
                 ref = self._store_attachment(
-                    Attachment(content_type=mime_type, content_bytes=content_bytes)
+                    Attachment(content_type=mime_type, content_bytes=content_bytes),
+                    inline_value=data,
                 )
                 return {
                     **value,
@@ -986,7 +1407,8 @@ class LiveSpan(Span):
                 except Exception:
                     return None
                 ref = self._store_attachment(
-                    Attachment(content_type=f"image/{fmt}", content_bytes=content_bytes)
+                    Attachment(content_type=f"image/{fmt}", content_bytes=content_bytes),
+                    inline_value=data,
                 )
                 return {**value, "result": ref}
 
@@ -1410,6 +1832,18 @@ class LazySpan(Span):
         except AttributeError:
             return super().__getattr__(name)
 
+    def __reduce__(self):
+        # Rebuild from the stored dict; the copy materializes on first access.
+        return (LazySpan, (self.__dict__["_span_dict"],))
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "LazySpan":
+        new_lazy = LazySpan(
+            copy.deepcopy(self.__dict__["_span_dict"], memo),
+            raw_json=self.__dict__["_raw_json"],
+        )
+        memo[id(self)] = new_lazy
+        return new_lazy
+
     def __repr__(self):
         if self.__dict__.get("_materialized"):
             return super().__repr__()
@@ -1428,6 +1862,12 @@ class LazySpan(Span):
             f"span_id={span_dict.get('span_id')!r}, "
             f"parent_id={span_dict.get('parent_span_id')!r})"
         )
+
+
+def _reconstruct_span(span_dict: dict[str, Any], attachments: dict[str, Any]) -> Span:
+    span = Span.from_dict(span_dict)
+    span._attachments = attachments
+    return span
 
 
 class NoOpSpan(Span):
@@ -1454,6 +1894,14 @@ class NoOpSpan(Span):
         self._span = otel_span or NonRecordingSpan(context=None)
         self._attributes = {}
         self._links = []
+
+    def __reduce__(self):
+        return (NoOpSpan, (self._span,))
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "NoOpSpan":
+        new_noop = NoOpSpan(copy.deepcopy(self._span, memo))
+        memo[id(self)] = new_noop
+        return new_noop
 
     @property
     def trace_id(self):

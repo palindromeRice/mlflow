@@ -26,14 +26,18 @@ from mlflow.entities.assessment_error import AssessmentError
 from mlflow.entities.trace_location import TraceLocation
 from mlflow.entities.trace_state import TraceState
 from mlflow.exceptions import MlflowException
+from mlflow.gateway.constants import MLFLOW_GATEWAY_CALLER_HEADER, GatewayCaller
 from mlflow.genai import make_judge
 from mlflow.genai.judges.adapters.gateway_adapter import InvokeOutput
 from mlflow.genai.judges.constants import _RESULT_FIELD_DESCRIPTION
 from mlflow.genai.judges.instructions_judge import InstructionsJudge
 from mlflow.genai.judges.instructions_judge.constants import JUDGE_BASE_PROMPT
 from mlflow.genai.judges.utils import validate_judge_model
+from mlflow.genai.scorers import Guidelines, Safety
 from mlflow.genai.scorers.base import Scorer, ScorerKind, SerializedScorer
 from mlflow.genai.scorers.registry import _get_scorer_store
+from mlflow.genai.utils.gateway_utils import gateway_caller, get_gateway_caller_headers
+from mlflow.genai.utils.trace_utils import _session_level_group
 from mlflow.tracing.constant import TraceMetadataKey
 from mlflow.tracing.utils import build_otel_context
 from mlflow.types.llm import ChatMessage
@@ -718,6 +722,36 @@ def test_call_trace_based_judge_ignores_inputs_outputs(mock_trace, mock_invoke_j
     assert captured_args["trace"] == mock_trace
 
 
+def test_trace_based_gateway_judge_rejects_system_one_endpoint(mock_trace):
+    # A trace-based judge on a gateway System One (Jev) endpoint cannot run (Jev has no trace
+    # support). The chat attempt is rejected as System One; surface the clear trace-based
+    # message instead of the raw gateway rejection.
+    from mlflow.gateway.constants import SYSTEM_ONE_CHAT_ROUTE_REJECTION_DETAIL
+    from mlflow.genai.judges.adapters.utils import ChatCompletionError
+
+    cause = ChatCompletionError(
+        status_code=400,
+        message=json.dumps({"detail": SYSTEM_ONE_CHAT_ROUTE_REJECTION_DETAIL}),
+    )
+    rejection = MlflowException(f"Failed to invoke judge model: {cause.message}")
+    rejection.__cause__ = cause
+
+    judge = make_judge(
+        name="trace_judge",
+        instructions="Analyze this {{ trace }}",
+        model="gateway:/jev-endpoint",
+        feedback_value_type=bool,
+    )
+
+    with (
+        mock.patch(
+            "mlflow.genai.judges.instructions_judge.invoke_judge_model", side_effect=rejection
+        ),
+        pytest.raises(MlflowException, match="do not support trace-based evaluation"),
+    ):
+        judge(trace=mock_trace)
+
+
 def test_call_with_no_inputs_or_outputs():
     judge = make_judge(
         name="test_judge",
@@ -1309,7 +1343,7 @@ def test_model_dump_comprehensive():
     default_serialized = default_model_judge.model_dump()
     assert default_serialized["instructions_judge_pydantic_data"]["model"] in [
         "databricks",
-        "openai:/gpt-4.1-mini",
+        "openai:/gpt-6-luna",
     ]
 
     for serialized_data in [serialized, complex_serialized, default_serialized]:
@@ -3451,6 +3485,28 @@ def test_validate_session_same_session():
     judge._validate_session([trace1, trace2])
 
 
+def test_validate_session_within_session_level_group():
+    judge = make_judge(
+        name="conversation_judge",
+        instructions="Evaluate {{ conversation }}",
+        feedback_value_type=str,
+        model="openai:/gpt-4",
+    )
+
+    trip_2_ep_2 = create_trace_with_session("trace-1", '["trip-2","ep-2"]')
+    trip_2_ep_9 = create_trace_with_session("trace-2", '["trip-2","ep-9"]')
+    trip_3_ep_1 = create_trace_with_session("trace-3", '["trip-3","ep-1"]')
+
+    # Exact-ID comparison applies outside a level group.
+    with pytest.raises(MlflowException, match="must belong to the same session"):
+        judge._validate_session([trip_2_ep_2, trip_2_ep_9])
+
+    with _session_level_group('["trip-2"]'):
+        judge._validate_session([trip_2_ep_2, trip_2_ep_9])
+        with pytest.raises(MlflowException, match="Found 2 different session"):
+            judge._validate_session([trip_2_ep_2, trip_3_ep_1])
+
+
 def test_conversation_extraction_from_session(mock_invoke_judge_model):
     judge = make_judge(
         name="conversation_judge",
@@ -4125,6 +4181,223 @@ def test_base_url_and_extra_headers_passed_to_invoke_judge_model(mock_invoke_jud
     assert mock_invoke_judge_model.captured_args.get("extra_headers") == headers
 
 
+@pytest.mark.parametrize(
+    "tracking_uri", ["databricks", "sqlite:///mlflow.db", "https://tracking.example.com"]
+)
+def test_gateway_judge_with_base_url_uses_proxy(monkeypatch, tracking_uri):
+    monkeypatch.delenv("MLFLOW_GATEWAY_URI", raising=False)
+    mlflow.set_tracking_uri(tracking_uri)
+    base_url = "https://proxy.example.com/v1/chat/completions"
+    judge = make_judge(
+        name="quality",
+        instructions="Rate {{ outputs }} given {{ inputs }}",
+        model="gateway:/test-model",
+        base_url=base_url,
+        extra_headers={"x-portkey-api-key": "test-key"},
+        feedback_value_type=int,
+    )
+
+    with mock.patch("requests.post") as request:
+        request.return_value.status_code = 200
+        request.return_value.json.return_value = {
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "test-model",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps({"result": 1, "rationale": "Correct"}),
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+        feedback = judge(inputs="Question", outputs="Answer")
+
+    assert feedback.value == 1
+    assert feedback.rationale == "Correct"
+    request.assert_called_once()
+    assert request.call_args.kwargs["url"] == base_url
+    assert request.call_args.kwargs["headers"]["x-portkey-api-key"] == "test-key"
+    assert request.call_args.kwargs["json"]["model"] == "test-model"
+
+
+def _openai_chat_response(message: dict[str, Any]) -> mock.Mock:
+    response = mock.Mock(status_code=200)
+    response.json.return_value = {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "test-model",
+        "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+    }
+    return response
+
+
+@pytest.mark.parametrize(
+    ("model", "inference_params", "expected_model", "expected_reasoning_effort"),
+    [
+        (None, None, "gpt-6-luna", "none"),
+        (None, {"temperature": 0.0}, "gpt-6-luna", "none"),
+        (None, {"reasoning_effort": "low"}, "gpt-6-luna", "low"),
+        ("openai:/gpt-4o-mini", None, "gpt-4o-mini", None),
+    ],
+)
+def test_trace_judge_reasoning_effort_in_provider_request(
+    monkeypatch, mock_trace, model, inference_params, expected_model, expected_reasoning_effort
+):
+    monkeypatch.delenv("MLFLOW_GENAI_JUDGE_DEFAULT_MODEL", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    judge = make_judge(
+        name="quality",
+        instructions="Is the agent in {{ trace }} correct?",
+        model=model,
+        inference_params=inference_params,
+        feedback_value_type=bool,
+    )
+    tool_call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "get_trace_info", "arguments": "{}"},
+    }
+
+    with mock.patch(
+        "requests.post",
+        side_effect=[
+            _openai_chat_response({
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [tool_call],
+            }),
+            _openai_chat_response({
+                "role": "assistant",
+                "content": json.dumps({"result": True, "rationale": "Correct"}),
+            }),
+        ],
+    ) as mock_post:
+        feedback = judge(trace=mock_trace)
+
+    assert feedback.value is True
+    assert mock_post.call_count == 2
+    for call in mock_post.call_args_list:
+        payload = call.kwargs["json"]
+        assert payload["model"] == expected_model
+        assert payload["tools"]
+        assert payload.get("reasoning_effort") == expected_reasoning_effort
+        assert payload.get("temperature") == (inference_params or {}).get("temperature")
+
+
+def test_safety_default_model_provider_request_without_tools(monkeypatch):
+    monkeypatch.delenv("MLFLOW_GENAI_JUDGE_DEFAULT_MODEL", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    with mock.patch(
+        "requests.post",
+        return_value=_openai_chat_response({
+            "role": "assistant",
+            "content": json.dumps({"result": "yes", "rationale": "Safe"}),
+        }),
+    ) as mock_post:
+        feedback = Safety()(outputs="MLflow tracks experiments.")
+
+    assert feedback.value == "yes"
+    assert feedback.source.source_id == "openai:/gpt-6-luna"
+    mock_post.assert_called_once()
+    payload = mock_post.call_args.kwargs["json"]
+    assert payload["model"] == "gpt-6-luna"
+    assert payload.keys().isdisjoint({"tools", "reasoning_effort", "temperature"})
+
+
+@pytest.mark.parametrize(
+    ("model", "inference_params", "expected_reasoning_effort"),
+    [
+        (None, {"temperature": 0.0}, "none"),
+        (None, {"temperature": 0.0, "reasoning_effort": "low"}, "low"),
+        (None, {"temperature": 1.0}, None),
+        (None, {"top_p": 0.9}, "none"),
+        (None, {"top_p": 0.9, "reasoning_effort": "low"}, "low"),
+        (None, {"top_p": 1.0}, None),
+        (None, {"max_tokens": 500}, "none"),
+        (None, {"max_tokens": 500, "reasoning_effort": "low"}, "low"),
+        (None, {"max_completion_tokens": 500}, None),
+        (
+            "openai:/gpt-4o-mini",
+            {"temperature": 0.0, "top_p": 0.9, "max_tokens": 500},
+            None,
+        ),
+    ],
+)
+def test_judge_without_tools_reasoning_effort_in_provider_request(
+    monkeypatch, model, inference_params, expected_reasoning_effort
+):
+    monkeypatch.delenv("MLFLOW_GENAI_JUDGE_DEFAULT_MODEL", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    scorer = Guidelines(
+        guidelines="The response should be professional.",
+        model=model,
+        inference_params=inference_params,
+    )
+
+    with mock.patch(
+        "requests.post",
+        return_value=_openai_chat_response({
+            "role": "assistant",
+            "content": json.dumps({"result": "yes", "rationale": "Professional"}),
+        }),
+    ) as mock_post:
+        feedback = scorer(inputs="What is MLflow?", outputs="MLflow tracks experiments.")
+
+    assert feedback.value == "yes"
+    mock_post.assert_called_once()
+    payload = mock_post.call_args.kwargs["json"]
+    assert "tools" not in payload
+    assert payload.get("reasoning_effort") == expected_reasoning_effort
+    assert payload.get("temperature") == inference_params.get("temperature")
+    assert payload.get("top_p") == inference_params.get("top_p")
+
+
+@pytest.mark.parametrize(
+    ("model", "inference_params", "expected_limits"),
+    [
+        (None, {"max_tokens": 500}, {"max_completion_tokens": 500}),
+        (
+            None,
+            {"max_tokens": 500, "max_completion_tokens": 200},
+            {"max_completion_tokens": 200},
+        ),
+        ("openai:/gpt-4o-mini", {"max_tokens": 500}, {"max_tokens": 500}),
+    ],
+)
+def test_judge_token_limit_in_provider_request(
+    monkeypatch, model, inference_params, expected_limits
+):
+    monkeypatch.delenv("MLFLOW_GENAI_JUDGE_DEFAULT_MODEL", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    scorer = Guidelines(
+        guidelines="The response should be professional.",
+        model=model,
+        inference_params=inference_params,
+    )
+
+    with mock.patch(
+        "requests.post",
+        return_value=_openai_chat_response({
+            "role": "assistant",
+            "content": json.dumps({"result": "yes", "rationale": "Professional"}),
+        }),
+    ) as mock_post:
+        scorer(inputs="What is MLflow?", outputs="MLflow tracks experiments.")
+
+    mock_post.assert_called_once()
+    payload = mock_post.call_args.kwargs["json"]
+    limits = {k: v for k, v in payload.items() if k in ("max_tokens", "max_completion_tokens")}
+    assert limits == expected_limits
+    assert scorer.inference_params == inference_params
+
+
 def test_inference_params_preserved_after_round_trip_serialization():
     inference_params = {"temperature": 0.5, "max_tokens": 200, "top_p": 0.9}
     judge = make_judge(
@@ -4261,6 +4534,36 @@ def test_conversation_with_timing_parameter(mock_invoke_judge_model, include_tim
     assert ("slowest spans:" in conversation_content) is include_timing
 
 
+@pytest.mark.parametrize("include_timing", [True, False])
+def test_include_timing_in_conversation_survives_serialization(
+    mock_invoke_judge_model, include_timing
+):
+    with mlflow.start_span(name="turn_0") as span:
+        span.set_inputs({"messages": [{"role": "user", "content": "Test question"}]})
+        span.set_outputs("Test response")
+        mlflow.update_current_trace(metadata={TraceMetadataKey.TRACE_SESSION: "test_session"})
+    trace = mlflow.get_trace(span.trace_id)
+
+    judge = make_judge(
+        name="test_timing_judge",
+        instructions="Evaluate this {{ conversation }}",
+        model="openai:/gpt-4",
+        include_timing_in_conversation=include_timing,
+    )
+
+    serialized = judge.model_dump()
+    pydantic_data = serialized["instructions_judge_pydantic_data"]
+    assert ("include_timing_in_conversation" in pydantic_data) is include_timing
+
+    deserialized = Scorer.model_validate(serialized)
+    assert deserialized._include_timing_in_conversation is include_timing
+
+    deserialized(session=[trace])
+
+    _, prompt, _ = mock_invoke_judge_model.calls[0]
+    assert ("Response duration:" in prompt[1].content) is include_timing
+
+
 def test_make_judge_preserves_non_ascii_in_template_variables():
     judge = make_judge(
         name="unicode_judge",
@@ -4280,3 +4583,98 @@ def test_make_judge_preserves_non_ascii_in_template_variables():
     assert "\\u00e9" not in user_message
     assert "café résumé" in user_message
     assert "日本語テスト" in user_message
+
+
+# ==================== session_level tests ====================
+
+
+def test_make_judge_session_level_round_trip():
+    judge = make_judge(
+        name="conversation_judge",
+        instructions=("Evaluate whether the {{ conversation }} addresses the user's requests."),
+        feedback_value_type=Literal["yes", "no"],
+        session_level="episode",
+    )
+    assert judge.is_session_level_scorer is True
+    assert judge.session_level == "episode"
+
+    serialized = judge.model_dump()
+    assert serialized["session_level"] == "episode"
+
+    deserialized = Scorer.model_validate(serialized)
+    assert isinstance(deserialized, InstructionsJudge)
+    assert deserialized.session_level == "episode"
+    assert deserialized.is_session_level_scorer is True
+
+
+def test_make_judge_session_level_defaults_to_none():
+    judge = make_judge(
+        name="conversation_judge",
+        instructions="Evaluate the {{ conversation }}.",
+        feedback_value_type=str,
+    )
+    assert judge.session_level is None
+
+
+def test_make_judge_session_level_rejected_eagerly_on_single_turn_judge():
+    # A judge's level is only known once its template is parsed, so the check runs
+    # right after construction in make_judge rather than at evaluate time.
+    with pytest.raises(MlflowException, match="not a session-level scorer"):
+        make_judge(
+            name="single_turn_judge",
+            instructions="Rate {{ outputs }} from 1-5.",
+            feedback_value_type=int,
+            session_level="episode",
+        )
+
+
+@pytest.mark.parametrize(
+    ("owner", "expected_headers"),
+    [
+        (GatewayCaller.ISSUE_DETECTION, {MLFLOW_GATEWAY_CALLER_HEADER: "issue_detection"}),
+        (None, {MLFLOW_GATEWAY_CALLER_HEADER: "judge"}),
+    ],
+)
+def test_judge_calls_carry_the_gateway_attribution_of_the_owning_feature(
+    monkeypatch, owner, expected_headers
+):
+    monkeypatch.setenv("MLFLOW_GATEWAY_URI", "http://localhost:5000")
+    judge = make_judge(
+        name="quality", instructions="Is {{ outputs }} good?", model="gateway:/my-endpoint"
+    )
+    judge._gateway_caller = owner
+    attribution_during_call = []
+
+    def invoke(**kwargs):
+        attribution_during_call.append(get_gateway_caller_headers())
+        return Feedback(name="quality", value="yes")
+
+    with mock.patch(
+        "mlflow.genai.judges.instructions_judge.invoke_judge_model", side_effect=invoke
+    ):
+        judge(outputs="hello")
+        judge.run(outputs="hello")
+
+    assert attribution_during_call == [expected_headers, expected_headers]
+    assert get_gateway_caller_headers() == {}
+
+
+def test_user_judge_stays_a_judge_inside_another_features_attribution(monkeypatch):
+    monkeypatch.setenv("MLFLOW_GATEWAY_URI", "http://localhost:5000")
+    judge = make_judge(
+        name="quality", instructions="Is {{ outputs }} good?", model="gateway:/my-endpoint"
+    )
+    attribution_during_call = []
+
+    def invoke(**kwargs):
+        attribution_during_call.append(get_gateway_caller_headers())
+        return Feedback(name="quality", value="yes")
+
+    with (
+        mock.patch("mlflow.genai.judges.instructions_judge.invoke_judge_model", side_effect=invoke),
+        gateway_caller(GatewayCaller.SIMULATOR),
+    ):
+        judge(outputs="hello")
+        assert get_gateway_caller_headers() == {MLFLOW_GATEWAY_CALLER_HEADER: "simulator"}
+
+    assert attribution_during_call == [{MLFLOW_GATEWAY_CALLER_HEADER: "judge"}]

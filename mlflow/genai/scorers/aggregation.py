@@ -2,13 +2,19 @@
 
 import collections
 import logging
+from typing import Collection
 
 import numpy as np
 
 from mlflow.entities.assessment import Feedback
-from mlflow.genai.evaluation.entities import EvalResult
+from mlflow.genai.evaluation.entities import EvalResult, ScorerStat
 from mlflow.genai.judges.builtin import CategoricalRating
 from mlflow.genai.scorers.base import AggregationFunc, Scorer
+from mlflow.utils.validation import (
+    MAX_ENTITY_KEY_LENGTH,
+    path_not_unique,
+    validate_param_and_metric_name,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -23,9 +29,21 @@ _AGGREGATE_FUNCTIONS = {
 }
 
 
+def is_named_after_other_scorer(
+    feedback: Feedback, producer: str, scorer_names: Collection[str]
+) -> bool:
+    """
+    Whether the scorer ``producer`` named ``feedback`` after another scorer of the evaluation.
+    ``<scorer>/<aggregation>`` belongs to the scorer with that name, so such feedback is left out.
+    """
+    return feedback.name != producer and feedback.name in scorer_names
+
+
 def compute_aggregated_metrics(
     eval_results: list[EvalResult],
     scorers: list[Scorer],
+    extra_aggregations: dict[str, list[str]] | None = None,
+    scorer_stats: dict[str, ScorerStat] | None = None,
 ) -> dict[str, float]:
     """
     Generates the aggregated per-run metrics from the evaluation result for each row.
@@ -33,26 +51,49 @@ def compute_aggregated_metrics(
     Args:
         eval_results: List of EvalResult objects
         scorers: List of scorers
+        extra_aggregations: Aggregations to compute by scorer name, on top of the scorer's own
+            ``aggregations``.
+        scorer_stats: Invocation stats by scorer name. Logged as ``<scorer>/error_count`` for
+            scorers that failed at least once.
 
     Returns:
         Dictionary of aggregated metrics (metric name -> aggregated value)
     """
+    scorer_names = {scorer.name for scorer in scorers}
     # Collect assessment values in a flat dictionary
     assessment_values: dict[str, list[float]] = collections.defaultdict(list)
+    excluded_feedback: set[tuple[str, str]] = set()
     for eval_result in eval_results:
+        producers = {
+            id(feedback): scorer_name for feedback, scorer_name in eval_result.feedback_scorer_names
+        }
         for assessment in eval_result.assessments:
             if isinstance(assessment, Feedback):
+                producer = producers.get(id(assessment), assessment.name)
+                if is_named_after_other_scorer(assessment, producer, scorer_names):
+                    excluded_feedback.add((assessment.name, producer))
+                    continue
                 value = _cast_assessment_value_to_float(assessment)
                 if value is not None:  # Exclude None from aggregation
                     assessment_values[assessment.name].append(value)
 
+    for name, producer in sorted(excluded_feedback):
+        _logger.warning(
+            f"Scorer {producer!r} returned feedback named {name!r}, which is also the name of "
+            f"another scorer. The '{name}/...' metrics only include feedback from scorer "
+            f"{name!r}. Rename the feedback to aggregate it separately."
+        )
+
+    extra_aggregations = extra_aggregations or {}
     # List all aggregations to compute for each scorer
     scorer_aggregations = {}
     for scorer in scorers:
-        if scorer.aggregations is not None:
-            scorer_aggregations[scorer.name] = scorer.aggregations
-        else:
-            scorer_aggregations[scorer.name] = ["mean"]  # default to compute mean only
+        # Default to computing the mean only
+        aggregations = list(scorer.aggregations) if scorer.aggregations is not None else ["mean"]
+        aggregations += [
+            agg for agg in extra_aggregations.get(scorer.name, []) if agg not in aggregations
+        ]
+        scorer_aggregations[scorer.name] = aggregations
 
     # Compute aggregates
     result = {}
@@ -60,23 +101,39 @@ def compute_aggregated_metrics(
         if not values:
             continue
 
-        # Get the function name from the returned assessment name.
-        scorer_function_name = name.split("/", 1)[-1]
+        # Match the scorer by its exact name first, since scorer names may contain "/";
+        # otherwise strip the namespace prefix from the returned assessment name.
+        scorer_name = name if name in scorer_aggregations else name.split("/", 1)[-1]
 
         # Compute aggregations for the scorer, defaulting to just ["mean"]
-        aggregations_to_compute = scorer_aggregations.get(scorer_function_name, ["mean"])
+        aggregations_to_compute = scorer_aggregations.get(scorer_name, ["mean"])
         aggregation_results = _compute_aggregations(values, aggregations_to_compute)
 
         # Each aggregation should be logged as a separate metric
         for agg_name, agg_value in aggregation_results.items():
             result[f"{name}/{agg_name}"] = agg_value
 
+    # Count failures per scorer invocation (a row, or a session for session-level scorers), the
+    # same count as the failure summary. A custom aggregation named "error_count" takes precedence.
+    for name, stat in (scorer_stats or {}).items():
+        if not stat.has_failures:
+            continue
+        key = f"{name}/error_count"
+        if (
+            len(key) > MAX_ENTITY_KEY_LENGTH
+            or not validate_param_and_metric_name(key)
+            or path_not_unique(key)
+        ):
+            _logger.warning("Skipping scorer error count with invalid metric key %r.", key)
+            continue
+        result.setdefault(key, stat.failure_count)
+
     return result
 
 
 def _cast_assessment_value_to_float(assessment: Feedback) -> float | None:
     """Cast the value of an assessment to a float."""
-    if isinstance(assessment.value, (int, float, bool)):
+    if isinstance(assessment.value, (int, float, bool, np.number, np.bool_)):
         return float(assessment.value)
     elif (
         isinstance(assessment.value, str)

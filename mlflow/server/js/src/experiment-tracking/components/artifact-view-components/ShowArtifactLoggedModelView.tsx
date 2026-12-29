@@ -8,8 +8,8 @@
 import React, { Component } from 'react';
 import yaml from 'js-yaml';
 import '../../../common/styles/CodeSnippet.css';
-import { MLMODEL_FILE_NAME, SERVING_INPUT_FILE_NAME } from '../../constants';
-import { getArtifactContent, getArtifactLocationUrl } from '../../../common/utils/ArtifactUtils';
+import { MLMODEL_FILE_NAME } from '../../constants';
+import { getArtifactContent } from '../../../common/utils/ArtifactUtils';
 import { SchemaTable } from '../../../model-registry/components/SchemaTable';
 import {
   RegisteringModelDocUrl,
@@ -17,7 +17,7 @@ import {
   PyfuncDocUrl,
   CustomPyfuncModelsDocUrl,
 } from '../../../common/constants';
-import { Typography } from '@databricks/design-system';
+import { Button, Typography } from '@databricks/design-system';
 import type { IntlShape } from 'react-intl';
 import { FormattedMessage, injectIntl } from 'react-intl';
 
@@ -25,25 +25,23 @@ import './ShowArtifactLoggedModelView.css';
 import { ArtifactViewSkeleton } from './ArtifactViewSkeleton';
 import { ArtifactViewErrorState } from './ArtifactViewErrorState';
 import { ShowArtifactCodeSnippet } from './ShowArtifactCodeSnippet';
+import ShowArtifactTextView, { VERY_LARGE_ARTIFACT_SIZE } from './ShowArtifactTextView';
 import { fetchArtifactUnified } from './utils/fetchArtifactUnified';
-import type { KeyValueEntity } from '../../../common/types';
+import type { LoggedModelArtifactViewerProps } from './ArtifactViewComponents.types';
 
 const { Paragraph, Text, Title } = Typography;
 
-type OwnProps = {
-  experimentId: string;
+type Props = {
   runUuid: string;
   path: string;
   getArtifact?: (...args: any[]) => any;
   artifactRootUri: string;
+  isMLmodelFile?: boolean;
   registeredModelLink?: string;
   intl: IntlShape;
-  entityTags?: Partial<KeyValueEntity>[];
-};
+} & LoggedModelArtifactViewerProps;
 
 type State = any;
-
-type Props = OwnProps & typeof ShowArtifactLoggedModelViewImpl.defaultProps;
 
 export class ShowArtifactLoggedModelViewImpl extends Component<Props, State> {
   constructor(props: Props) {
@@ -51,9 +49,11 @@ export class ShowArtifactLoggedModelViewImpl extends Component<Props, State> {
     this.fetchLoggedModelMetadata = this.fetchLoggedModelMetadata.bind(this);
   }
 
-  static defaultProps = {
-    getArtifact: getArtifactContent,
-  };
+  private artifactRequestId = 0;
+
+  componentWillUnmount() {
+    this.artifactRequestId += 1;
+  }
 
   state = {
     loading: true,
@@ -63,6 +63,8 @@ export class ShowArtifactLoggedModelViewImpl extends Component<Props, State> {
     flavor: undefined,
     loader_module: undefined,
     hasInputExample: false,
+    rawContent: undefined as string | undefined,
+    showRaw: false,
   };
 
   componentDidMount() {
@@ -70,11 +72,28 @@ export class ShowArtifactLoggedModelViewImpl extends Component<Props, State> {
   }
 
   componentDidUpdate(prevProps: Props) {
-    if (this.props.path !== prevProps.path || this.props.runUuid !== prevProps.runUuid) {
+    if (
+      this.props.path !== prevProps.path ||
+      this.props.runUuid !== prevProps.runUuid ||
+      this.props.artifactRootUri !== prevProps.artifactRootUri ||
+      this.props.isLoggedModelsMode !== prevProps.isLoggedModelsMode ||
+      this.props.loggedModelId !== prevProps.loggedModelId ||
+      this.props.isMLmodelFile !== prevProps.isMLmodelFile
+    ) {
       this.fetchLoggedModelMetadata();
     }
   }
+  static getDerivedStateFromError(error: Error) {
+    return { error, loading: false };
+  }
+
   static getLearnModelRegistryLinkUrl = () => RegisteringModelDocUrl;
+
+  get modelUri() {
+    const { runUuid, path, isMLmodelFile, isLoggedModelsMode, loggedModelId } = this.props;
+    const directory = isMLmodelFile ? path.slice(0, Math.max(0, path.lastIndexOf('/'))) : path;
+    return isLoggedModelsMode && loggedModelId ? `models:/${loggedModelId}` : `runs:/${runUuid}/${directory}`;
+  }
 
   renderModelRegistryText() {
     return this.props.registeredModelLink ? (
@@ -219,8 +238,7 @@ mlflow.models.predict(
 
   renderNonPyfuncCodeSnippet() {
     const { flavor } = this.state;
-    const { runUuid, path } = this.props;
-    const modelPath = `runs:/${runUuid}/${path}`;
+    const modelPath = this.modelUri;
 
     if (flavor === 'mleap') {
       // MLeap models can't be reloaded in Python.
@@ -274,8 +292,7 @@ mlflow.models.predict(
     if (this.state.loader_module === 'mlflow.spark') {
       return this.renderMlflowSparkCodeSnippet();
     }
-    const { runUuid, path } = this.props;
-    const modelPath = `runs:/${runUuid}/${path}`;
+    const modelPath = this.modelUri;
     return (
       <>
         <Title level={3}>
@@ -299,8 +316,7 @@ mlflow.models.predict(
   }
 
   renderMlflowSparkCodeSnippet() {
-    const { runUuid, path } = this.props;
-    const modelPath = `runs:/${runUuid}/${path}`;
+    const modelPath = this.modelUri;
     return (
       <>
         <Title level={3}>
@@ -332,8 +348,7 @@ mlflow.models.predict(
   }
 
   renderModelPredictCodeSnippet() {
-    const { runUuid, path } = this.props;
-    const modelPath = `runs:/${runUuid}/${path}`;
+    const modelPath = this.modelUri;
     return (
       <>
         <Title level={3}>
@@ -347,12 +362,46 @@ mlflow.models.predict(
     );
   }
 
+  renderRawToggle() {
+    return (
+      <Button
+        componentId="mlflow.artifact-logged-model.show-raw"
+        type="tertiary"
+        onClick={() => this.setState(({ showRaw }: { showRaw: boolean }) => ({ showRaw: !showRaw }))}
+      >
+        {this.state.showRaw ? (
+          <FormattedMessage
+            defaultMessage="Show model details"
+            description="Switch from raw MLmodel YAML to the model preview"
+          />
+        ) : (
+          <FormattedMessage
+            defaultMessage="Show raw YAML"
+            description="Switch from the model preview to the raw MLmodel file"
+          />
+        )}
+      </Button>
+    );
+  }
+
   render() {
     if (this.state.loading) {
       return <ArtifactViewSkeleton className="artifact-logged-model-view-loading" />;
+    } else if (this.state.rawContent !== undefined && (this.state.showRaw || this.state.error)) {
+      return (
+        <div css={{ display: 'flex', flex: 1, flexDirection: 'column', minHeight: 0 }}>
+          {!this.state.error && this.state.rawContent.length <= VERY_LARGE_ARTIFACT_SIZE && this.renderRawToggle()}
+          <ShowArtifactTextView
+            {...this.props}
+            size={this.state.rawContent.length}
+            getArtifact={async () => this.state.rawContent}
+          />
+        </div>
+      );
     } else if (this.state.error) {
       return (
         <ArtifactViewErrorState
+          error={this.state.error}
           className="artifact-logged-model-view-error"
           description={
             <FormattedMessage
@@ -363,6 +412,10 @@ mlflow.models.predict(
         />
       );
     } else {
+      const { isLoggedModelsMode, isMLmodelFile, path } = this.props;
+      const isNestedLoggedModel = isLoggedModelsMode && isMLmodelFile && path.includes('/');
+      const flavor = isNestedLoggedModel ? undefined : this.state.flavor;
+      const showRegistryText = !isLoggedModelsMode && (!isMLmodelFile || this.props.registeredModelLink);
       return (
         <div className="mlflow-ShowArtifactPage">
           <div className="mlflow-show-artifact-logged-model-view">
@@ -370,61 +423,63 @@ mlflow.models.predict(
               className="artifact-logged-model-view-header"
               style={{ marginTop: 16, marginBottom: 16, marginLeft: 16 }}
             >
+              {this.props.isMLmodelFile && this.renderRawToggle()}
               <Title level={2}>
                 <FormattedMessage defaultMessage="MLflow Model" description="Heading text for mlflow model artifact" />
               </Title>
-              {this.state.flavor === 'pyfunc' ? (
+              {flavor === 'pyfunc' ? (
                 <FormattedMessage
                   defaultMessage="The code snippets below demonstrate how to make predictions using the logged model."
                   description="Subtext heading explaining the below section of the model artifact view on how users can prediction using the registered logged model"
                 />
-              ) : (
+              ) : flavor ? (
                 <FormattedMessage
                   defaultMessage="The code snippets below demonstrate how to load the logged model."
                   description="Subtext heading explaining the below section of the model artifact view on how users can load the registered logged model"
                 />
-              )}{' '}
-              {this.renderModelRegistryText()}
+              ) : null}{' '}
+              {showRegistryText && this.renderModelRegistryText()}
             </div>
             <hr />
-            <div
-              className="artifact-logged-model-view-schema-table"
-              style={{ width: '45%', marginLeft: 16, float: 'left' }}
-            >
-              <Title level={3}>
-                <FormattedMessage
-                  defaultMessage="Model schema"
-                  description="Heading text for the model schema of the registered model from the experiment run"
-                />
-              </Title>
-              <div className="content">
-                <Text>
+            <div css={{ display: 'flex', flexWrap: 'wrap', gap: 16, paddingInline: 16 }}>
+              <div className="artifact-logged-model-view-schema-table" css={{ flex: '1 1 320px', minWidth: 0 }}>
+                <Title level={3}>
                   <FormattedMessage
-                    defaultMessage="Input and output schema for your model. <link>Learn more</link>"
-                    description="Input and output params of the model that is registered from the experiment run"
-                    values={{
-                      link: (
-                        chunks: any, // Reported during ESLint upgrade
-                      ) => (
-                        // eslint-disable-next-line react/jsx-no-target-blank
-                        <a href={ModelSignatureUrl} target="_blank">
-                          {chunks}
-                        </a>
-                      ),
-                    }}
+                    defaultMessage="Model schema"
+                    description="Heading text for the model schema of the registered model from the experiment run"
                   />
-                </Text>
+                </Title>
+                <div className="content">
+                  <Text>
+                    <FormattedMessage
+                      defaultMessage="Input and output schema for your model. <link>Learn more</link>"
+                      description="Input and output params of the model that is registered from the experiment run"
+                      values={{
+                        link: (
+                          chunks: any, // Reported during ESLint upgrade
+                        ) => (
+                          // eslint-disable-next-line react/jsx-no-target-blank
+                          <a href={ModelSignatureUrl} target="_blank">
+                            {chunks}
+                          </a>
+                        ),
+                      }}
+                    />
+                  </Text>
+                </div>
+                <div style={{ marginTop: 12 }}>
+                  <SchemaTable
+                    schema={{ inputs: this.state.inputs, outputs: this.state.outputs }}
+                    defaultExpandAllRows
+                  />
+                </div>
               </div>
-              <div style={{ marginTop: 12 }}>
-                <SchemaTable schema={{ inputs: this.state.inputs, outputs: this.state.outputs }} defaultExpandAllRows />
-              </div>
-            </div>
-            <div
-              className="artifact-logged-model-view-code-group"
-              style={{ width: '50%', marginRight: 16, float: 'right' }}
-            >
-              {this.renderModelPredictCodeSnippet()}
-              {this.state.flavor === 'pyfunc' ? this.renderPyfuncCodeSnippet() : this.renderNonPyfuncCodeSnippet()}
+              {flavor && (
+                <div className="artifact-logged-model-view-code-group" css={{ flex: '1 1 320px', minWidth: 0 }}>
+                  {this.renderModelPredictCodeSnippet()}
+                  {flavor === 'pyfunc' ? this.renderPyfuncCodeSnippet() : this.renderNonPyfuncCodeSnippet()}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -434,19 +489,38 @@ mlflow.models.predict(
 
   /** Fetches artifacts and updates component state with the result */
   fetchLoggedModelMetadata() {
-    const MLModelArtifactPath = `${this.props.path}/${MLMODEL_FILE_NAME}`;
-    const { getArtifact, path, runUuid, experimentId, entityTags } = this.props;
+    const requestId = ++this.artifactRequestId;
+    this.setState({ loading: true, error: undefined, rawContent: undefined, showRaw: false });
+    const {
+      artifactRootUri,
+      getArtifact = getArtifactContent,
+      isMLmodelFile,
+      isLoggedModelsMode,
+      loggedModelId,
+      path,
+      runUuid,
+    } = this.props;
+    const MLModelArtifactPath = isMLmodelFile ? path : `${path}/${MLMODEL_FILE_NAME}`;
 
     fetchArtifactUnified(
       {
         path: MLModelArtifactPath,
         runUuid,
-        experimentId,
-        entityTags,
+        artifactRootUri,
+        isLoggedModelsMode,
+        loggedModelId,
       },
       getArtifact,
     )
       .then((response: any) => {
+        if (requestId !== this.artifactRequestId) return;
+        if (isMLmodelFile) {
+          this.setState({ rawContent: response });
+          if (response.length > VERY_LARGE_ARTIFACT_SIZE) {
+            this.setState({ showRaw: true, loading: false });
+            return;
+          }
+        }
         const parsedJson = yaml.safeLoad(response);
         if (parsedJson.signature) {
           const inputs = Array.isArray(parsedJson.signature.inputs)
@@ -457,10 +531,10 @@ mlflow.models.predict(
             ? parsedJson.signature.outputs
             : JSON.parse(parsedJson.signature.outputs || '[]');
 
-          this.setState({
-            inputs,
-            outputs,
-          });
+          if (!Array.isArray(inputs) || !Array.isArray(outputs)) {
+            throw new Error('Invalid model signature');
+          }
+          this.setState({ inputs, outputs });
         } else {
           this.setState({ inputs: '', outputs: '' });
         }
@@ -474,12 +548,10 @@ mlflow.models.predict(
         } else {
           this.setState({ flavor: Object.keys(parsedJson.flavors)[0] });
         }
-        this.setState({ loading: false });
-        if (parsedJson.saved_input_example_info && parsedJson.saved_input_example_info.artifact_path) {
-          this.setState({ hasInputExample: true });
-        }
+        this.setState({ loading: false, hasInputExample: Boolean(parsedJson.saved_input_example_info?.artifact_path) });
       })
       .catch((error: any) => {
+        if (requestId !== this.artifactRequestId) return;
         this.setState({ error: error, loading: false });
       });
   }
